@@ -3,9 +3,8 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   Production MQTT transport over the `:emqtt` Erlang client.
 
   Pulled in only when the operator added `{:emqtt, "~> 1.16"}` to their
-  app's deps (`:emqtt` is an `optional: true` dep). Compile-time
-  `Code.ensure_loaded?/1` guards keep the rest of the library usable
-  without it.
+  app's deps (`:emqtt` is an `optional: true` dep). Without it,
+  `connect/2` returns `{:error, :emqtt_not_available}`.
 
   ## Connection options
 
@@ -28,6 +27,10 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   """
 
   @behaviour SootDeviceProtocol.MQTT.Transport
+
+  # :emqtt is optional; without it this module still compiles (and
+  # `connect/2` returns `{:error, :emqtt_not_available}`).
+  @compile {:no_warn_undefined, :emqtt}
 
   alias SootDeviceProtocol.MQTT.Message
 
