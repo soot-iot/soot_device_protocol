@@ -35,7 +35,9 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
     * `:connect_timeout` — seconds, default 10.
     * `:emqtt` — keyword of further `:emqtt.start_link/1` options,
       merged last. `ssl_opts` given here are merged over the generated
-      ones.
+      ones, except those that decide what is verified (`:verify`,
+      `:verify_fun`, `:server_name_indication`,
+      `:customize_hostname_check`), which are ignored.
 
   The broker is verified as described in `SootDeviceProtocol.TLS`: chain
   and host name, with no way to switch it off short of `tls: false`.
@@ -98,11 +100,17 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
           reconnect: 0
         ] ++
           client_id(opts, identity) ++
-          if(tls?, do: [ssl: true, ssl_opts: Keyword.merge(tls, extra_ssl)], else: [])
+          if(tls?, do: [ssl: true, ssl_opts: Keyword.merge(tls, tunable(extra_ssl))], else: [])
 
       {:ok, Keyword.merge(base, extra), identity[:cert_pem] && TLS.fingerprint(identity.cert_pem)}
     end
   end
+
+  # Extra ssl options may tune the connection (ciphers, versions,
+  # depth), not what is verified.
+  @verification [:verify, :verify_fun, :server_name_indication, :customize_hostname_check]
+
+  defp tunable(ssl_opts), do: Keyword.drop(ssl_opts, @verification)
 
   defp fetch_host(opts) do
     case Keyword.get(opts, :host) do
