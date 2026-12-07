@@ -5,24 +5,88 @@ defmodule SootDeviceProtocol.MQTT.ClientTest do
   alias SootDeviceProtocol.MQTT.Transport.Test, as: TestTransport
 
   setup do
-    {:ok, pid} =
-      Client.start_link(
-        transport: TestTransport,
-        transport_opts: [],
-        name: nil
+    pid =
+      start_supervised!(
+        {Client,
+         transport: TestTransport,
+         transport_opts: [notify: self()],
+         initial_backoff_ms: 1,
+         max_backoff_ms: 5,
+         name: nil}
       )
 
-    transport = :sys.get_state(pid).transport
-
-    on_exit(fn ->
-      try do
-        GenServer.stop(pid)
-      catch
-        :exit, _ -> :ok
-      end
-    end)
-
+    assert_receive {:test_transport_connected, transport}
     %{client: pid, transport: transport}
+  end
+
+  describe "reconnect" do
+    test "a lost connection is re-established and subscriptions are restored", %{
+      client: client,
+      transport: transport
+    } do
+      me = self()
+      :ok = Client.subscribe(client, "a/+", 1, fn msg -> send(me, {:got, msg.payload}) end)
+      :ok = Client.subscribe(client, "b/#", 0, fn msg -> send(me, {:got_b, msg.payload}) end)
+      assert :connected = Client.watch(client)
+
+      TestTransport.drop(transport, :broker_gone)
+
+      assert_receive {:soot_mqtt, ^client, :disconnected}
+      assert_receive {:test_transport_connected, new_transport}
+      assert_receive {:soot_mqtt, ^client, :connected}
+      assert new_transport.agent != transport.agent
+
+      assert TestTransport.subscriptions(new_transport) == MapSet.new(["a/+", "b/#"])
+
+      TestTransport.deliver(new_transport, Message.new("a/x", "after"))
+      assert_receive {:got, "after"}
+    end
+
+    test "starts without a broker, retries with backoff, and makes the recorded subscriptions" do
+      attempts = :counters.new(1, [])
+
+      connect = fn ->
+        :counters.add(attempts, 1, 1)
+        if :counters.get(attempts, 1) < 4, do: {:error, :econnrefused}, else: :ok
+      end
+
+      client =
+        start_supervised!(
+          {Client,
+           transport: TestTransport,
+           transport_opts: [notify: self(), connect: connect],
+           initial_backoff_ms: 1,
+           max_backoff_ms: 5,
+           name: nil},
+          id: :offline
+        )
+
+      refute Client.connected?(client)
+      assert {:error, :not_connected} = Client.publish(client, "t", "p")
+      assert :ok = Client.subscribe(client, "later/+", 1, fn _ -> :ok end)
+
+      assert_receive {:test_transport_connected, transport}, 1_000
+      assert :counters.get(attempts, 1) == 4
+      assert Client.connected?(client)
+      assert TestTransport.subscriptions(transport) == MapSet.new(["later/+"])
+    end
+
+    test "reconnect/1 replaces the connection", %{client: client, transport: transport} do
+      assert :ok = Client.reconnect(client)
+      assert_receive {:test_transport_connected, new_transport}
+      assert new_transport.agent != transport.agent
+      refute Process.alive?(transport.agent)
+    end
+
+    test "an unsubscribed filter is not restored", %{client: client, transport: transport} do
+      :ok = Client.subscribe(client, "keep", 0, fn _ -> :ok end)
+      :ok = Client.subscribe(client, "gone", 0, fn _ -> :ok end)
+      :ok = Client.unsubscribe(client, "gone")
+      TestTransport.drop(transport)
+      assert_receive {:test_transport_connected, new_transport}
+      assert Client.connected?(client)
+      assert TestTransport.subscriptions(new_transport) == MapSet.new(["keep"])
+    end
   end
 
   test "publish/4 forwards through the transport", %{client: client, transport: transport} do

@@ -1,33 +1,60 @@
 defmodule SootDeviceProtocol.MQTT.Client do
   @moduledoc """
-  Device-side MQTT client. GenServer that owns a transport, dispatches
-  inbound messages to subscribed handlers, and exposes a small API
-  matching the spec's `connect / disconnect / publish / subscribe`
-  surface.
+  Device-side MQTT client. A GenServer that owns a transport connection,
+  keeps it up, and routes inbound messages to subscribed handlers.
 
-  The transport is pluggable: in production it's
-  `SootDeviceProtocol.MQTT.Transport.EMQTT`; in tests it's
-  `SootDeviceProtocol.MQTT.Transport.Test`.
+  The transport is pluggable: `SootDeviceProtocol.MQTT.Transport.EMQTT`
+  (the default) talks to a broker; `SootDeviceProtocol.MQTT.Transport.Test`
+  is the in-memory one for tests.
 
-  Inbound publishes are routed to handlers registered with
-  `subscribe/4`. Handlers are arity-1 functions of an
-  `SootDeviceProtocol.MQTT.Message`. They run in the client's process,
-  so any work that may block (storage writes, HTTP calls) belongs in a
-  separately-supervised process the handler hands off to.
+  ## Connection lifecycle
 
-  Reconnect / backoff is the operator's job — wrap this GenServer in a
-  `Supervisor` with whatever policy fits the target.
+  The client connects when it starts. If that fails (broker unreachable,
+  device not enrolled yet) it still starts, and retries with capped
+  exponential backoff with full jitter (`SootDeviceProtocol.Backoff`).
+  When an established connection is lost it reconnects the same way.
+
+  Subscriptions belong to the client, not to a connection: `subscribe/4`
+  records the filter and handler, and every (re)connect subscribes all
+  recorded filters again. `subscribe/4` therefore succeeds while
+  disconnected. `publish/4` does not queue: while disconnected it
+  returns `{:error, :not_connected}`.
+
+  Processes that need to act on a reconnect (the shadow publishes its
+  reported state again) call `watch/2` and receive
+  `{:soot_mqtt, client_pid, :connected | :disconnected}`.
+
+  A transport may report that its connection is stale
+  (`c:SootDeviceProtocol.MQTT.Transport.stale?/1`; the emqtt transport
+  does when the enrolled certificate in storage has been replaced). The
+  client checks every `:stale_check_ms` and reconnects, which is how a
+  renewed certificate is picked up. `reconnect/1` forces the same.
+
+  Handlers are arity-1 functions of a `SootDeviceProtocol.MQTT.Message`
+  and run in the client's process, so anything that may block belongs in
+  a process the handler hands off to.
   """
 
   use GenServer
   require Logger
 
-  alias SootDeviceProtocol.Events
-  alias SootDeviceProtocol.MQTT.Message
+  alias SootDeviceProtocol.{Backoff, Events}
+  alias SootDeviceProtocol.MQTT.{Message, Transport}
+
+  @default_stale_check_ms 60_000
 
   defmodule State do
     @moduledoc false
-    defstruct [:transport_mod, :transport, handlers: []]
+    defstruct [
+      :transport_mod,
+      :transport_opts,
+      :transport,
+      :backoff,
+      :retry_timer,
+      :stale_check_ms,
+      subscriptions: [],
+      watchers: %{}
+    ]
   end
 
   @type t :: GenServer.server()
@@ -37,30 +64,62 @@ defmodule SootDeviceProtocol.MQTT.Client do
   @doc """
   Start the client.
 
-  Required:
     * `:transport`      — module implementing
-      `SootDeviceProtocol.MQTT.Transport`.
-    * `:transport_opts` — keyword forwarded to `connect/2`.
+      `SootDeviceProtocol.MQTT.Transport` (default
+      `SootDeviceProtocol.MQTT.Transport.EMQTT`).
+    * `:transport_opts` — keyword passed to the transport's `connect/2`
+      on every connect.
+    * `:initial_backoff_ms` / `:max_backoff_ms` — reconnect backoff
+      (defaults 1 s and 5 min).
+    * `:stale_check_ms` — how often to ask the transport whether the
+      connection is stale (default 60 s; `nil` never).
+    * `:name` — registered name (default this module; `nil` for none).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    name = Keyword.get(opts, :name, __MODULE__)
-    GenServer.start_link(__MODULE__, opts, name: name)
+    case Keyword.get(opts, :name, __MODULE__) do
+      nil -> GenServer.start_link(__MODULE__, opts)
+      name -> GenServer.start_link(__MODULE__, opts, name: name)
+    end
   end
 
   @doc "Stop the client and disconnect the transport."
   @spec disconnect(t()) :: :ok
   def disconnect(server \\ __MODULE__), do: GenServer.stop(server)
 
-  @doc "Publish a message; fire and forget."
+  @doc "Whether the client currently has a broker connection."
+  @spec connected?(t()) :: boolean()
+  def connected?(server \\ __MODULE__), do: GenServer.call(server, :connected?)
+
+  @doc """
+  Drop the current connection, if any, and connect again now. Returns
+  whether the new connection came up; if not, the usual retry continues.
+  """
+  @spec reconnect(t()) :: :ok | {:error, term()}
+  def reconnect(server \\ __MODULE__), do: GenServer.call(server, :reconnect, 60_000)
+
+  @doc """
+  Have `pid` sent `{:soot_mqtt, client_pid, :connected}` and
+  `{:soot_mqtt, client_pid, :disconnected}` on every later change of the
+  connection. Returns the current state.
+  """
+  @spec watch(t(), pid()) :: :connected | :disconnected
+  def watch(server \\ __MODULE__, pid \\ self()) when is_pid(pid),
+    do: GenServer.call(server, {:watch, pid})
+
+  @doc """
+  Publish a message. Returns `{:error, :not_connected}` while there is no
+  connection; nothing is queued.
+  """
   @spec publish(t(), String.t(), binary(), keyword()) :: :ok | {:error, term()}
   def publish(server \\ __MODULE__, topic, payload, opts \\ []) do
     GenServer.call(server, {:publish, Message.new(topic, payload, opts)})
   end
 
   @doc """
-  Subscribe to `filter` and route incoming messages to `handler`. The
-  handler is `(message -> any())`.
+  Subscribe to `filter` and route incoming messages to `handler`, a
+  `(message -> any())` function. The subscription is kept across
+  reconnects; while disconnected it is recorded and made on connect.
   """
   @spec subscribe(t(), String.t(), 0 | 1 | 2, (Message.t() -> any())) :: :ok | {:error, term()}
   def subscribe(server \\ __MODULE__, filter, qos, handler) when is_function(handler, 1) do
@@ -77,20 +136,41 @@ defmodule SootDeviceProtocol.MQTT.Client do
 
   @impl true
   def init(opts) do
-    transport_mod = Keyword.fetch!(opts, :transport)
-    transport_opts = Keyword.get(opts, :transport_opts, [])
+    # The transport's connection process is linked to us; its exit is
+    # how a lost connection shows up.
+    Process.flag(:trap_exit, true)
 
-    case transport_mod.connect(transport_opts, self()) do
-      {:ok, transport} ->
-        Events.emit([:soot_device, :mqtt, :connect], %{}, %{transport: transport_mod})
-        {:ok, %State{transport_mod: transport_mod, transport: transport}}
+    state = %State{
+      transport_mod: Keyword.get(opts, :transport, Transport.EMQTT),
+      transport_opts: Keyword.get(opts, :transport_opts, []),
+      stale_check_ms: Keyword.get(opts, :stale_check_ms, @default_stale_check_ms),
+      backoff:
+        Backoff.new(
+          initial: Keyword.get(opts, :initial_backoff_ms, 1_000),
+          max: Keyword.get(opts, :max_backoff_ms, 5 * 60_000)
+        )
+    }
 
-      {:error, _} = err ->
-        err
-    end
+    {:ok, state |> connect() |> schedule_stale_check()}
   end
 
   @impl true
+  def handle_call(:connected?, _from, state), do: {:reply, connected(state), state}
+
+  def handle_call(:reconnect, _from, state) do
+    state = state |> drop_connection(:reconnect) |> cancel_retry() |> connect()
+    {:reply, if(connected(state), do: :ok, else: {:error, :not_connected}), state}
+  end
+
+  def handle_call({:watch, pid}, _from, state) do
+    ref = Process.monitor(pid)
+    status = if connected(state), do: :connected, else: :disconnected
+    {:reply, status, %{state | watchers: Map.put(state.watchers, ref, pid)}}
+  end
+
+  def handle_call({:publish, %Message{}}, _from, %State{transport: nil} = state),
+    do: {:reply, {:error, :not_connected}, state}
+
   def handle_call({:publish, %Message{} = msg}, _from, state) do
     result = state.transport_mod.publish(state.transport, msg)
 
@@ -104,11 +184,14 @@ defmodule SootDeviceProtocol.MQTT.Client do
   end
 
   def handle_call({:subscribe, filter, qos, handler}, _from, state) do
-    case state.transport_mod.subscribe(state.transport, filter, qos) do
+    case transport_subscribe(state, filter, qos) do
       :ok ->
         Events.emit([:soot_device, :mqtt, :subscribe], %{}, %{filter: filter, qos: qos})
-        handlers = put_handler(state.handlers, filter, handler)
-        {:reply, :ok, %{state | handlers: handlers}}
+
+        subscriptions =
+          [{filter, qos, handler} | Enum.reject(state.subscriptions, &(elem(&1, 0) == filter))]
+
+        {:reply, :ok, %{state | subscriptions: subscriptions}}
 
       {:error, _} = err ->
         {:reply, err, state}
@@ -116,11 +199,14 @@ defmodule SootDeviceProtocol.MQTT.Client do
   end
 
   def handle_call({:unsubscribe, filter}, _from, state) do
-    case state.transport_mod.unsubscribe(state.transport, filter) do
+    result =
+      if state.transport, do: state.transport_mod.unsubscribe(state.transport, filter), else: :ok
+
+    case result do
       :ok ->
         Events.emit([:soot_device, :mqtt, :unsubscribe], %{}, %{filter: filter})
-        handlers = Enum.reject(state.handlers, fn {f, _} -> f == filter end)
-        {:reply, :ok, %{state | handlers: handlers}}
+        subscriptions = Enum.reject(state.subscriptions, &(elem(&1, 0) == filter))
+        {:reply, :ok, %{state | subscriptions: subscriptions}}
 
       {:error, _} = err ->
         {:reply, err, state}
@@ -135,15 +221,44 @@ defmodule SootDeviceProtocol.MQTT.Client do
       %{topic: msg.topic}
     )
 
-    route(msg, state.handlers)
+    route(msg, state.subscriptions)
     {:noreply, state}
   end
 
-  def handle_info({:soot_mqtt_disconnect, reason}, state) do
-    Events.emit([:soot_device, :mqtt, :disconnect], %{}, %{reason: reason})
-    Logger.warning("soot_device_protocol mqtt transport disconnected: #{inspect(reason)}")
-    {:noreply, state}
+  def handle_info({:soot_mqtt_disconnect, reason}, state), do: {:noreply, lost(state, reason)}
+
+  def handle_info({:soot_mqtt_disconnect, pid, reason}, %State{transport: %{pid: pid}} = state),
+    do: {:noreply, lost(state, reason)}
+
+  # From a connection that has already been replaced.
+  def handle_info({:soot_mqtt_disconnect, _pid, _reason}, state), do: {:noreply, state}
+
+  def handle_info({:EXIT, pid, reason}, %State{transport: %{pid: pid}} = state),
+    do: {:noreply, lost(state, reason)}
+
+  # A connection attempt that failed, or a connection we already dropped.
+  def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
+
+  def handle_info(:connect, %State{transport: nil} = state),
+    do: {:noreply, connect(%{state | retry_timer: nil})}
+
+  def handle_info(:connect, state), do: {:noreply, %{state | retry_timer: nil}}
+
+  def handle_info(:stale_check, state) do
+    state =
+      if state.transport && function_exported?(state.transport_mod, :stale?, 1) &&
+           state.transport_mod.stale?(state.transport) do
+        Logger.info("soot_device_protocol mqtt: identity changed, reconnecting")
+        state |> drop_connection(:stale) |> cancel_retry() |> connect()
+      else
+        state
+      end
+
+    {:noreply, schedule_stale_check(state)}
   end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state),
+    do: {:noreply, %{state | watchers: Map.delete(state.watchers, ref)}}
 
   def handle_info(_other, state), do: {:noreply, state}
 
@@ -153,19 +268,105 @@ defmodule SootDeviceProtocol.MQTT.Client do
     :ok
   end
 
-  # ─── routing ────────────────────────────────────────────────────────
+  # ─── connection ─────────────────────────────────────────────────────
 
-  defp route(%Message{topic: topic} = msg, handlers) do
-    handlers
-    |> Enum.filter(fn {filter, _} -> topic_matches?(filter, topic) end)
-    |> Enum.each(fn {_filter, handler} -> safe_call(handler, msg) end)
+  defp connected(%State{transport: transport}), do: transport != nil
+
+  defp connect(%State{} = state) do
+    case safe_connect(state) do
+      {:ok, transport} ->
+        state = %{state | transport: transport, backoff: Backoff.reset(state.backoff)}
+        Events.emit([:soot_device, :mqtt, :connect], %{}, %{transport: state.transport_mod})
+
+        case resubscribe(state) do
+          :ok ->
+            notify(state, :connected)
+            state
+
+          {:error, reason} ->
+            lost(state, {:resubscribe_failed, reason})
+        end
+
+      {:error, reason} ->
+        Logger.warning("soot_device_protocol mqtt connect failed: #{inspect(reason)}")
+        schedule_retry(state)
+    end
   end
 
-  defp put_handler(handlers, filter, handler) do
-    case Enum.split_with(handlers, fn {f, _} -> f == filter end) do
-      {[], rest} -> [{filter, handler} | rest]
-      {_existing, rest} -> [{filter, handler} | rest]
+  defp safe_connect(state) do
+    state.transport_mod.connect(state.transport_opts, self())
+  catch
+    :exit, reason -> {:error, {:exit, reason}}
+  end
+
+  defp resubscribe(state) do
+    state.subscriptions
+    |> Enum.reverse()
+    |> Enum.reduce_while(:ok, fn {filter, qos, _handler}, :ok ->
+      case state.transport_mod.subscribe(state.transport, filter, qos) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp transport_subscribe(%State{transport: nil}, _filter, _qos), do: :ok
+
+  defp transport_subscribe(state, filter, qos),
+    do: state.transport_mod.subscribe(state.transport, filter, qos)
+
+  defp lost(%State{transport: nil} = state, _reason), do: state
+
+  defp lost(state, reason) do
+    Logger.warning("soot_device_protocol mqtt connection lost: #{inspect(reason)}")
+    state |> drop_connection(reason) |> schedule_retry()
+  end
+
+  defp drop_connection(%State{transport: nil} = state, _reason), do: state
+
+  defp drop_connection(state, reason) do
+    try do
+      state.transport_mod.disconnect(state.transport)
+    catch
+      _kind, _error -> :ok
     end
+
+    Events.emit([:soot_device, :mqtt, :disconnect], %{}, %{reason: reason})
+    notify(state, :disconnected)
+    %{state | transport: nil}
+  end
+
+  defp schedule_retry(%State{retry_timer: nil} = state) do
+    {delay, backoff} = Backoff.next(state.backoff)
+    %{state | backoff: backoff, retry_timer: Process.send_after(self(), :connect, delay)}
+  end
+
+  defp schedule_retry(state), do: state
+
+  defp cancel_retry(%State{retry_timer: nil} = state), do: state
+
+  defp cancel_retry(%State{retry_timer: timer} = state) do
+    Process.cancel_timer(timer)
+    %{state | retry_timer: nil}
+  end
+
+  defp schedule_stale_check(%State{stale_check_ms: nil} = state), do: state
+
+  defp schedule_stale_check(%State{stale_check_ms: ms} = state) do
+    Process.send_after(self(), :stale_check, ms)
+    state
+  end
+
+  defp notify(state, event) do
+    Enum.each(state.watchers, fn {_ref, pid} -> send(pid, {:soot_mqtt, self(), event}) end)
+  end
+
+  # ─── routing ────────────────────────────────────────────────────────
+
+  defp route(%Message{topic: topic} = msg, subscriptions) do
+    subscriptions
+    |> Enum.filter(fn {filter, _qos, _handler} -> topic_matches?(filter, topic) end)
+    |> Enum.each(fn {_filter, _qos, handler} -> safe_call(handler, msg) end)
   end
 
   defp safe_call(handler, msg) do

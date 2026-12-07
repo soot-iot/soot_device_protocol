@@ -10,18 +10,13 @@ defmodule SootDeviceProtocol.Shadow.SyncTest do
   @base "tenants/acme/devices/d1/shadow"
 
   setup do
-    {:ok, mqtt} = Client.start_link(transport: TestTransport, transport_opts: [], name: nil)
+    mqtt =
+      start_supervised!(
+        {Client, transport: TestTransport, initial_backoff_ms: 1, max_backoff_ms: 5, name: nil}
+      )
+
     transport = :sys.get_state(mqtt).transport
-
     {:ok, storage} = Memory.open()
-
-    on_exit(fn ->
-      try do
-        GenServer.stop(mqtt)
-      catch
-        :exit, _ -> :ok
-      end
-    end)
 
     %{mqtt: mqtt, transport: transport, storage: storage}
   end
@@ -203,5 +198,29 @@ defmodule SootDeviceProtocol.Shadow.SyncTest do
     )
 
     assert_receive {:rate, 100}
+  end
+
+  test "after an MQTT reconnect the reported state is published again", ctx do
+    Storage.put(ctx.storage, :shadow_reported, %{"firmware_version" => "0.4.2"})
+
+    {:ok, sync} =
+      Sync.start_link(base_topic: @base, mqtt_client: ctx.mqtt, storage: ctx.storage, name: nil)
+
+    {:ok, _} = Sync.report(sync, "uptime", 7)
+    assert :connected = Client.watch(ctx.mqtt)
+    TestTransport.drop(ctx.transport)
+    assert_receive {:soot_mqtt, _, :connected}
+
+    # the watcher message reaches the shadow before this call does
+    _ = Sync.current(sync)
+    transport = :sys.get_state(ctx.mqtt).transport
+
+    assert MapSet.new([@base <> "/desired", @base <> "/delta"]) ==
+             TestTransport.subscriptions(transport)
+
+    assert [%Message{topic: @base <> "/reported", payload: payload}] =
+             TestTransport.published(transport)
+
+    assert Jason.decode!(payload) == %{"firmware_version" => "0.4.2", "uptime" => 7}
   end
 end

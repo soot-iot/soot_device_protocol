@@ -16,14 +16,29 @@ defmodule SootDeviceProtocol.MQTT.Transport.Test do
 
   @type t :: %__MODULE__{agent: pid(), owner: pid()}
 
+  @doc """
+  Options: `:connect` — a zero-arity function called on every connect
+  attempt; returning `{:error, reason}` makes the attempt fail.
+  `:notify` — a pid sent `{:test_transport_connected, transport}` on
+  every successful connect.
+  """
   @impl true
-  def connect(_opts, owner) when is_pid(owner) do
+  def connect(opts, owner) when is_pid(owner) do
+    case Keyword.get(opts, :connect, fn -> :ok end).() do
+      :ok -> do_connect(opts, owner)
+      {:error, _} = err -> err
+    end
+  end
+
+  defp do_connect(opts, owner) do
     {:ok, agent} =
       Agent.start_link(fn ->
         %{published: [], subscribed: MapSet.new(), unsubscribed: []}
       end)
 
-    {:ok, %__MODULE__{agent: agent, owner: owner}}
+    transport = %__MODULE__{agent: agent, owner: owner}
+    if pid = Keyword.get(opts, :notify), do: send(pid, {:test_transport_connected, transport})
+    {:ok, transport}
   end
 
   @impl true
@@ -59,7 +74,7 @@ defmodule SootDeviceProtocol.MQTT.Transport.Test do
 
   @impl true
   def disconnect(%__MODULE__{agent: agent}) do
-    Agent.stop(agent)
+    if Process.alive?(agent), do: Agent.stop(agent)
     :ok
   end
 
@@ -69,6 +84,13 @@ defmodule SootDeviceProtocol.MQTT.Transport.Test do
   @spec deliver(t(), Message.t()) :: :ok
   def deliver(%__MODULE__{owner: owner}, %Message{} = msg) do
     send(owner, {:soot_mqtt_msg, msg})
+    :ok
+  end
+
+  @doc "Simulate the broker dropping the connection."
+  @spec drop(t(), term()) :: :ok
+  def drop(%__MODULE__{owner: owner}, reason \\ :closed) do
+    send(owner, {:soot_mqtt_disconnect, reason})
     :ok
   end
 

@@ -20,6 +20,17 @@ framework.
   `EMQTT` (production, optional dep) and in-memory `Test` transports;
   MQTT-5 publish / invoke (correlation roundtrip) / dispatch with
   topic-filter wildcard matching.
+* `SootDeviceProtocol.TLS`: one set of `:ssl` client options for HTTP
+  and MQTT. Chain and host name are always verified (SNI for DNS names,
+  `iPAddress` SANs for IPs); the client identity is passed as DER in
+  memory.
+* MQTT: the emqtt transport authenticates with the enrolled operational
+  certificate from storage (`host:`, `port:`, `trust_pems:` options);
+  the client reconnects with backoff, restores subscriptions, starts
+  without a broker, reconnects when the stored certificate is renewed,
+  and the shadow republishes reported state after a reconnect. Tested
+  against Mosquitto with `require_certificate true`
+  (`mix test --only mqtt_broker`).
 * `SootDeviceProtocol.Shadow.Sync`: desired/delta/reported reconciliation
   with handler dispatch and persistence.
 * `SootDeviceProtocol.Commands.Dispatcher`: routes command messages to
@@ -48,6 +59,15 @@ framework.
 * `SootDeviceProtocol.Test.{FakeHTTP, Ingest, PKI, PlugHTTP}` fixtures shipped in
   `lib/` for downstream test suites — supersedes the now-dissolved
   `soot_device_test` library.
+
+### Fixed (before release)
+
+* The HTTP client disabled SNI, which also disabled the host name check:
+  any certificate from a trusted CA was accepted for any host.
+* The emqtt transport passed MQTT 5 properties with string keys, which
+  emqtt rejects (`{:bad_property, "Correlation-Data"}`): command replies
+  and anything with a content type or response topic crashed the client.
+* A lost MQTT connection was only logged.
 
 ### Removed (before release)
 

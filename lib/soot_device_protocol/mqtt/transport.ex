@@ -13,6 +13,14 @@ defmodule SootDeviceProtocol.MQTT.Transport do
   Connect to the broker, publish/subscribe under MQTT 5 semantics, and
   forward incoming messages to the owning process as
   `{:soot_mqtt_msg, %SootDeviceProtocol.MQTT.Message{}}`.
+
+  A lost connection is reported to the owner as
+  `{:soot_mqtt_disconnect, reason}`, or, when the transport state is a
+  struct with a `:pid` field naming its connection process, as
+  `{:soot_mqtt_disconnect, pid, reason}` or by that (linked) process
+  exiting; reports about a pid other than the current one are ignored. The
+  owner reconnects by calling `connect/2` again; a transport does not
+  reconnect on its own.
   """
 
   alias SootDeviceProtocol.MQTT.Message
@@ -25,4 +33,13 @@ defmodule SootDeviceProtocol.MQTT.Transport do
               :ok | {:error, term()}
   @callback unsubscribe(state(), topic_filter :: String.t()) :: :ok | {:error, term()}
   @callback disconnect(state()) :: :ok
+
+  @doc """
+  Whether the connection should be replaced although it is up, for
+  example because it was authenticated with a certificate that has since
+  been renewed.
+  """
+  @callback stale?(state()) :: boolean()
+
+  @optional_callbacks stale?: 1
 end

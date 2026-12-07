@@ -13,7 +13,8 @@ this layer and starts the same processes.
 | --- | --- |
 | Identity: bootstrap cert + token → operational mTLS identity | `SootDeviceProtocol.Enrollment` |
 | Contract bundle fetch, signature check, change notification | `SootDeviceProtocol.Contract.Refresh` |
-| MQTT 5 client (emqtt, optional dep, or the in-memory test transport) | `SootDeviceProtocol.MQTT.Client` |
+| MQTT 5 client with reconnect (emqtt, optional dep, or the in-memory test transport) | `SootDeviceProtocol.MQTT.Client` |
+| TLS options: chain and host name verification, in-memory client identity | `SootDeviceProtocol.TLS` |
 | Shadow desired/reported reconciliation | `SootDeviceProtocol.Shadow.Sync` |
 | Command dispatch with correlation replies | `SootDeviceProtocol.Commands.Dispatcher` |
 | Telemetry upload as Arrow IPC | `SootDeviceProtocol.Telemetry.Pipeline` |
@@ -58,9 +59,15 @@ children = [
      trust_pems: trust,
      subject: "/CN=ACME-EU-WIDGET-0001-000001"
    ],
+   mqtt: [transport_opts: [host: "mqtt.example.com", port: 8883, trust_pems: trust]],
    contract_refresh: [
      url: "https://soot.example.com/.well-known/soot/contract",
      trust_pems: trust
+   ],
+   shadow: [
+     base_topic: "tenants/acme/devices/ACME-EU-WIDGET-0001-000001/shadow",
+     mqtt_client: SootDeviceProtocol.MQTT.Client,
+     handlers: %{"led" => fn value, _meta -> MyApp.Led.set(value) end}
    ],
    telemetry: [
      base_url: "https://soot.example.com",
@@ -90,8 +97,32 @@ Supervisor.start_link(children, strategy: :rest_for_one)
 SootDeviceProtocol.Telemetry.Pipeline.report("door", %{open: true})
 ```
 
-Contract refresh and the telemetry pipeline present the operational identity
-that enrollment stored; no certificate needs to be passed to them.
+Contract refresh, the telemetry pipeline and the MQTT client present the
+operational identity that enrollment stored; no certificate needs to be passed
+to them, and the private key is handed to `:ssl` in memory, never written to a
+file.
+
+## TLS
+
+Every outbound connection (HTTP and MQTT) verifies the server's chain against
+`:trust_pems` and its certificate against the host being connected to
+(`SootDeviceProtocol.TLS`). There is no switch to relax this. A server reached
+by IP address needs an `iPAddress` subject alternative name; an `https` request
+without trust certificates is refused before it is made.
+
+## MQTT
+
+`SootDeviceProtocol.MQTT.Client` connects with the enrolled certificate, and
+keeps the connection up: a failed or lost connection is retried with capped,
+jittered exponential backoff, every subscription is made again on reconnect,
+and `Shadow.Sync` publishes its reported state again. The client starts even
+when the broker is unreachable or the device is not enrolled yet. `publish/4`
+returns `{:error, :not_connected}` while offline; nothing is queued. When the
+certificate in storage is replaced (a renewal), the client notices within
+`:stale_check_ms` (default 60 s) and reconnects with the new one.
+
+The contract bundle does not carry the broker's address, so the host and port
+are configuration.
 
 ## Telemetry
 
@@ -138,9 +169,17 @@ responses), `Ingest` (a plug that behaves like the backend's ingest endpoint
 and decodes what it received) and `PlugHTTP` (an HTTP client that calls a
 plug in-process).
 
-`mix test` runs everything except one ClickHouse interoperability test, which
-inserts an encoded batch into a real server; see
-`test/integration/clickhouse_arrow_test.exs` for how to run it.
+`mix test` runs everything except two tagged integration suites:
+
+* `mix test --only mqtt_broker` runs the MQTT client, shadow and commands
+  against Mosquitto with client certificates required. It needs Docker and
+  starts and removes its own container (`test/integration/mqtt_broker_test.exs`).
+  CI runs it.
+* `mix test --only clickhouse` inserts an encoded batch into a real ClickHouse;
+  see `test/integration/clickhouse_arrow_test.exs` for how to run it.
+
+`Test.PKI.issue/3` takes `san:` (DNS names and IP tuples), since clients check
+the host name.
 
 ## Installer
 

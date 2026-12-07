@@ -10,6 +10,11 @@ defmodule SootDeviceProtocol.Shadow.Sync do
 
   ## Lifecycle
 
+    0. After every MQTT reconnect the client restores the two
+       subscriptions and this process publishes `<base>/reported`
+       again; a retained (or re-sent) `<base>/desired` then reconciles
+       as in step 2. Updates made while disconnected are persisted and
+       so are part of that publish.
     1. On `init/1` the GenServer reads the persisted reported state from
        storage (`:shadow_reported`) — defaulting to `%{}` — subscribes
        to `<base>/desired` and `<base>/delta`, and publishes
@@ -67,6 +72,7 @@ defmodule SootDeviceProtocol.Shadow.Sync do
       :storage,
       :qos,
       :retain,
+      publish_on_connect?: true,
       handlers: %{},
       reported: %{}
     ]
@@ -123,8 +129,12 @@ defmodule SootDeviceProtocol.Shadow.Sync do
     }
 
     :ok = subscribe_topics(state)
+    # The client restores the subscriptions after a reconnect; the
+    # reported state has to be published again by us.
+    _ = MQTT.Client.watch(mqtt, self())
+    state = %{state | publish_on_connect?: Keyword.get(opts, :publish_on_boot?, true)}
 
-    if Keyword.get(opts, :publish_on_boot?, true) and reported != %{} do
+    if state.publish_on_connect? and reported != %{} do
       publish_reported(state)
     end
 
@@ -150,6 +160,13 @@ defmodule SootDeviceProtocol.Shadow.Sync do
   def handle_info({:shadow_inbound, source, %Message{} = msg}, state) do
     {:noreply, apply_inbound(state, source, msg)}
   end
+
+  def handle_info({:soot_mqtt, _client, :connected}, state) do
+    if state.publish_on_connect? and state.reported != %{}, do: publish_reported(state)
+    {:noreply, state}
+  end
+
+  def handle_info({:soot_mqtt, _client, :disconnected}, state), do: {:noreply, state}
 
   # ─── reconcile flow ─────────────────────────────────────────────────
 

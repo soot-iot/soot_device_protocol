@@ -27,6 +27,9 @@ defmodule SootDeviceProtocol.Supervisor do
                             `SootDeviceProtocol.Enrollment.start_link/1`.
     * `:mqtt`             — keyword passed to
                             `SootDeviceProtocol.MQTT.Client.start_link/1`.
+                            `:storage` is added to its `:transport_opts`
+                            so the emqtt transport connects with the
+                            enrolled identity.
     * `:contract_refresh` — keyword passed to
                             `SootDeviceProtocol.Contract.Refresh.start_link/1`.
     * `:shadow`           — keyword passed to
@@ -75,10 +78,20 @@ defmodule SootDeviceProtocol.Supervisor do
     ]
     |> Enum.reject(fn {_mod, child_opts} -> is_nil(child_opts) end)
     |> Enum.map(fn
-      {MQTT.Client, child_opts} -> {MQTT.Client, child_opts}
+      {MQTT.Client, child_opts} -> {MQTT.Client, with_transport_storage(child_opts, storage)}
       {Commands.Dispatcher, child_opts} -> {Commands.Dispatcher, child_opts}
       {mod, child_opts} -> {mod, Keyword.put_new(child_opts, :storage, storage)}
     end)
+  end
+
+  # The emqtt transport reads the enrolled identity from storage.
+  defp with_transport_storage(child_opts, storage) do
+    Keyword.update(
+      child_opts,
+      :transport_opts,
+      [storage: storage],
+      &Keyword.put_new(&1, :storage, storage)
+    )
   end
 
   defp enabled(opts, key) do

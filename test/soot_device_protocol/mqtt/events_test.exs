@@ -26,12 +26,8 @@ defmodule SootDeviceProtocol.MQTT.EventsTest do
 
     on_exit(fn -> :telemetry.detach(handler_id) end)
 
-    {:ok, mqtt} = Client.start_link(transport: TestTransport, transport_opts: [], name: nil)
+    mqtt = start_supervised!({Client, transport: TestTransport, transport_opts: [], name: nil})
     transport = :sys.get_state(mqtt).transport
-
-    on_exit(fn ->
-      if Process.alive?(mqtt), do: GenServer.stop(mqtt)
-    end)
 
     %{client: mqtt, transport: transport}
   end
