@@ -217,8 +217,9 @@ handling and the stream configuration, and
 `SootDeviceProtocol.Test.*` ships in `lib/` for downstream suites:
 `PKI` (ephemeral CA, signed contract bundles), `FakeHTTP` (stubbed
 responses), `Ingest` (a plug that behaves like the backend's ingest endpoint
-and decodes what it received) and `PlugHTTP` (an HTTP client that calls a
-plug in-process).
+and decodes what it received), `Backend` (a plug that enrolls, serves a signed
+contract bundle and ingests: enough backend to boot a device against) and
+`PlugHTTP` (an HTTP client that calls a plug in-process).
 
 `mix test` runs everything except two tagged integration suites:
 

@@ -71,7 +71,7 @@ framework.
 * `SootDeviceProtocol.Supervisor`: `:rest_for_one` wiring of all of the
   above so users compose a working device with a single supervisor
   child.
-* `SootDeviceProtocol.Test.{FakeHTTP, Ingest, PKI, PlugHTTP}` fixtures shipped in
+* `SootDeviceProtocol.Test.{Backend, FakeHTTP, Ingest, PKI, PlugHTTP}` fixtures shipped in
   `lib/` for downstream test suites — supersedes the now-dissolved
   `soot_device_test` library.
 

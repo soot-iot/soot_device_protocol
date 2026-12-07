@@ -65,6 +65,29 @@ defmodule SootDeviceProtocol.Test.PKI do
     }
   end
 
+  @doc """
+  Sign a PEM-encoded CSR with `ca`, as the backend's enrollment endpoint
+  does. The certificate takes the CSR's subject; `device_id` is its
+  common name.
+  """
+  @spec sign_csr(map(), String.t()) :: %{cert_pem: String.t(), device_id: String.t()}
+  def sign_csr(ca, csr_pem) do
+    csr = X509.CSR.from_pem!(csr_pem)
+    true = X509.CSR.valid?(csr)
+    subject = X509.CSR.subject(csr)
+    [device_id | _] = X509.RDNSequence.get_attr(subject, :commonName)
+
+    cert =
+      X509.Certificate.new(X509.CSR.public_key(csr), subject, ca.cert, ca.private,
+        template: :server,
+        extensions: [
+          subject_alt_name: X509.Certificate.Extension.subject_alt_name([device_id])
+        ]
+      )
+
+    %{cert_pem: X509.Certificate.to_pem(cert), device_id: device_id}
+  end
+
   defp san_entry(ip) when is_tuple(ip), do: {:iPAddress, ip |> Tuple.to_list() |> ip_bytes()}
   defp san_entry(name) when is_binary(name), do: name
 
