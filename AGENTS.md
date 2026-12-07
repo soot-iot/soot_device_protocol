@@ -7,12 +7,19 @@ NIFs, no heavy dependencies.
 ## Layout
 
 - `lib/soot_device_protocol/telemetry/` — `Pipeline` (batch and immediate
-  uploads), `Windows` (pure: Mobius samples to rows), `MobiusReader`,
-  `Encoder.Arrow`, `Descriptor`, `Outbox`.
+  uploads, pending batches, sequence blocks, clock handling), `Windows` (pure:
+  Mobius samples to rows, staleness of last values), `MobiusReader`,
+  `Encoder.Arrow`, `Descriptor`, `Outbox`, `Clock`.
+- `lib/soot_device_protocol/tls.ex` — the one place `:ssl` client options are
+  built, for HTTP and MQTT. Chain and host name are always verified.
+- `lib/soot_device_protocol/mqtt/` — `Client` (owns reconnect, subscriptions
+  and connection watchers) and the transports. The emqtt transport reads the
+  enrolled certificate from storage on every connect.
 - `lib/soot_device_protocol/contract/` — bundle parsing/verification and the
   refresher. `Bundle.streams/1` is what feeds stream schemas to the pipeline.
 - `lib/soot_device_protocol/test/` — fixtures shipped for downstream suites
-  (`PKI`, `FakeHTTP`, `Ingest`, `PlugHTTP`). They are part of the public API.
+  (`PKI`, `FakeHTTP`, `Ingest`, `Backend`, `PlugHTTP`). They are part of the
+  public API; `soot_device`'s installer generates tests that use them.
 - `lib/mix/tasks/` — the Igniter installer.
 
 ## Rules of the road
@@ -22,15 +29,29 @@ NIFs, no heavy dependencies.
 - The wire format is fixed by the backend (`soot_telemetry` ingest plug):
   Arrow IPC stream, headers `x-stream`, `x-schema-fingerprint`,
   `x-sequence-start`, `x-sequence-end`. Columns follow the contract
-  descriptor; `server_set` fields are never sent.
+  descriptor; `server_set` fields are never sent. A batch is retried
+  unchanged (same rows, same sequence range) until the backend answers; keep
+  `Test.Ingest` in step with `SootTelemetry.Ingest.Sequence`.
+  `test/integration/backend_ingest_test.exs` runs against the real plug
+  (soot_telemetry is a test-only dependency): if it fails after a
+  `mix deps.update soot_telemetry`, the backend changed and the pipeline has
+  to follow.
+- Never weaken TLS verification to make a test pass. `Test.PKI.issue/3` takes
+  `san:` for host names and IP addresses.
+- Storage writes cost flash. Do not add a write per row or per tick; see
+  "Flash wear" in the README for the current budget.
 - mobius and arrow are tracked from GitHub `main`. Read their source under
   `deps/` before relying on an API.
 - Everything CI runs must pass with no warnings: `mix deps.unlock
   --check-unused`, `mix deps.audit`, `mix format --check-formatted`,
   `mix compile --warnings-as-errors`, `mix credo --strict`, `mix sobelow`,
   `mix test`, `mix dialyzer`.
-- `mix test --only clickhouse` needs a ClickHouse server; see
+- `mix test --only mqtt_broker` starts its own Mosquitto container with client
+  certificates required (needs Docker; CI runs it).
+  `mix test --only clickhouse` needs a ClickHouse server; see
   `test/integration/clickhouse_arrow_test.exs`.
+- A shell pipeline hides a failing check's exit status: run each check on its
+  own (or with `set -o pipefail`) before pushing.
 
 <!-- usage-rules-start -->
 <!-- igniter-start -->
