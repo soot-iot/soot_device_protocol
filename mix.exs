@@ -2,13 +2,13 @@ defmodule SootDeviceProtocol.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/lawik/soot_device_protocol"
+  @source_url "https://github.com/soot-iot/soot_device_protocol"
 
   def project do
     [
       app: :soot_device_protocol,
       version: @version,
-      elixir: "~> 1.16",
+      elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       consolidate_protocols: Mix.env() == :prod,
@@ -35,7 +35,13 @@ defmodule SootDeviceProtocol.MixProject do
   defp aliases do
     [
       format: "format --migrate",
-      credo: "credo --strict"
+      credo: "credo --strict",
+      sobelow: "sobelow --config",
+      # GHSA-w4f7-4cxr-rv3c covers cowboy < 2.16.0 and gun < 2.4.0.
+      # mix_audit applies both ranges to either package, so it flags the
+      # patched gun 2.8 that emqtt pulls in. Drop the ignore once
+      # mix_audit matches the range per package.
+      "deps.audit": "deps.audit --ignore-advisory-ids GHSA-w4f7-4cxr-rv3c"
     ]
   end
 
@@ -70,31 +76,33 @@ defmodule SootDeviceProtocol.MixProject do
   defp deps do
     [
       {:jason, "~> 1.4"},
-      {:x509, "~> 0.8"},
-      {:telemetry, "~> 1.0"},
+      {:x509, "~> 0.9"},
+      {:telemetry, "~> 1.4"},
+      # On-device store for all numeric data. Tracks main because
+      # mobius_smarts (used by soot_device) does.
+      {:mobius, github: "mobius-home/mobius", branch: "main"},
+      # Pure-Elixir Arrow IPC for the ingest wire format. 0.2.0 is not
+      # on Hex yet.
+      {:arrow, github: "lawik/arrow", branch: "main"},
       # Optional MQTT 5 client; the runtime only loads it via the
       # :emqtt transport, so a device that only uses the test transport
       # (or another implementation) need not pull it in.
-      {:emqtt, "~> 1.14", optional: true},
+      {:emqtt, "~> 1.16", optional: true},
       # Required by the SootDeviceProtocol.Test.Ingest fixture, which
       # ships in lib/ so downstream tests (soot_device, end-user
       # device tests) can use it through the path/hex dep.
-      {:plug, "~> 1.19"},
+      {:plug, "~> 1.20"},
       # Optional installer tooling — only loaded when the consumer is
       # running `mix igniter.install soot_device_protocol`. The runtime
       # never references Igniter.
-      {:igniter, "~> 0.6", optional: true},
+      {:igniter, "~> 0.9", optional: true},
       # Dev / test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:ex_doc, "~> 0.34", only: [:dev], runtime: false},
+      {:ex_doc, "~> 0.40", only: [:dev], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
-      {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false},
-      {:usage_rules, "~> 1.2", only: [:dev], runtime: false},
-      # Optional Duxedo backend for Telemetry.Buffer. Default
-      # `Buffer.Memory` is what tests exercise; `Buffer.Duxedo` only
-      # compiles when an operator opts duxedo into their device app.
-      {:duxedo, github: "soot-iot/duxedo", branch: "main", optional: true}
+      {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false},
+      {:usage_rules, "~> 1.3", only: [:dev], runtime: false}
     ]
   end
 end
