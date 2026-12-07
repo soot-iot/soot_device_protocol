@@ -36,12 +36,18 @@ defmodule SootDeviceProtocol.Events do
 
   ## Telemetry pipeline
 
-    * `[:soot_device, :pipeline, :write]`   — `%{bytes: integer()}`,
+    * `[:soot_device, :pipeline, :write]` — a row was reported on an
+      immediate stream. `%{bytes: integer()}`,
       `%{stream: String.t(), seq: integer()}`.
-    * `[:soot_device, :pipeline, :flush, :start]` — `%{}`, `%{stream: String.t()}`.
+    * `[:soot_device, :pipeline, :flush, :start]` — an upload attempt.
+      `%{system_time: integer()}`, `%{stream: String.t(), rows: integer()}`.
     * `[:soot_device, :pipeline, :flush, :stop]` —
-      `%{duration_ms: integer(), rows: integer(), bytes: integer()}`,
-      `%{stream: String.t(), result: term()}`.
+      `%{duration_ms: integer()}`, metadata adds `:result` (`:ok`,
+      `{:retry, reason}`, `{:refresh, reason}`, ...).
+    * `[:soot_device, :pipeline, :drop]` — rows were discarded.
+      `%{rows: integer()}`, `%{stream: String.t(), reason: term()}`;
+      reasons are `:outbox_full`, `:missing_required`, `:encoder_error`,
+      `:fingerprint_mismatch`, `:stream_retired`.
   """
 
   @doc """

@@ -96,6 +96,47 @@ defmodule SootDeviceProtocol.Contract.Bundle do
     }
   end
 
+  @doc """
+  The telemetry streams the bundle describes, keyed by stream name.
+
+  Each stream is published as two assets: `streams/<name>.json`
+  (fingerprint, ingest endpoint, sequence field) and
+  `streams/<name>.arrow_schema` (the schema descriptor the fingerprint
+  is computed from). A stream missing either asset, or whose assets do
+  not parse, is left out.
+
+      %{"vibration" => %{
+          fingerprint: "<sha256 hex>",
+          ingest_endpoint: "/ingest/vibration",
+          descriptor: %{"name" => "vibration", "fields" => [...]}
+        }}
+  """
+  @spec streams(t()) :: %{
+          required(String.t()) => %{
+            fingerprint: String.t(),
+            ingest_endpoint: String.t(),
+            descriptor: map()
+          }
+        }
+  def streams(%__MODULE__{assets: assets}) do
+    for {"streams/" <> file, body} <- assets,
+        String.ends_with?(file, ".json"),
+        name = String.trim_trailing(file, ".json"),
+        {:ok, %{"schema_fingerprint" => fingerprint} = meta} <- [Jason.decode(body)],
+        is_binary(fingerprint),
+        {:ok, schema} <- [Map.fetch(assets, "streams/" <> name <> ".arrow_schema")],
+        {:ok, %{"fields" => fields} = descriptor} <- [Jason.decode(schema)],
+        is_list(fields),
+        into: %{} do
+      {name,
+       %{
+         fingerprint: fingerprint,
+         ingest_endpoint: Map.get(meta, "ingest_endpoint") || "/ingest/" <> name,
+         descriptor: descriptor
+       }}
+    end
+  end
+
   # ─── verification steps ──────────────────────────────────────────────
 
   defp verify_assets(%__MODULE__{manifest: %{"assets" => index}, assets: blobs}) do

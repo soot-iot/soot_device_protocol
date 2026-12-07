@@ -41,8 +41,6 @@ defmodule Mix.Tasks.SootDeviceProtocol.Install.Docs do
 
     ## Options
 
-      * `--example` — currently a no-op; reserved for future use to
-        seed example device behavior.
       * `--yes` — answer "yes" to dependency-fetching prompts.
     """
   end
@@ -62,9 +60,9 @@ if Code.ensure_loaded?(Igniter) do
         example: __MODULE__.Docs.example(),
         only: nil,
         composes: [],
-        schema: [example: :boolean, yes: :boolean],
-        defaults: [example: false, yes: false],
-        aliases: [y: :yes, e: :example]
+        schema: [yes: :boolean],
+        defaults: [yes: false],
+        aliases: [y: :yes]
       }
     end
 
@@ -220,8 +218,12 @@ if Code.ensure_loaded?(Igniter) do
            part of pre-provisioning.
         2. Set `#{env_prefix}_CONTRACT_URL` and friends to the URLs
            your Soot backend is serving from.
-        3. Boot the app — the supervisor blocks on enrollment, then
-           starts contract refresh and (if configured) MQTT.
+        3. Boot the app — the supervisor starts enrollment, contract
+           refresh and (if configured) MQTT.
+        4. For telemetry, start Mobius with your metrics before the
+           supervisor and add a `telemetry:` entry (see
+           `SootDeviceProtocol.Telemetry.Pipeline`) to
+           `protocol_opts/1`.
 
       For the higher-level DSL with declarative `identity`, `shadow`,
       `commands`, and `telemetry` blocks, see `mix igniter.install soot_device`.
@@ -238,7 +240,7 @@ else
     def run(_argv) do
       Mix.shell().error("""
       The task `soot_device_protocol.install` requires igniter. Add
-      `{:igniter, "~> 0.6"}` to your project deps and try again, or
+      `{:igniter, "~> 0.9"}` to your project deps and try again, or
       invoke via:
 
           mix igniter.install soot_device_protocol

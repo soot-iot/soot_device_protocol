@@ -2,20 +2,19 @@ defmodule SootDeviceProtocol do
   @moduledoc """
   Imperative device-side runtime for the Soot framework.
 
-  This package implements the five behaviors a Soot device honors:
+    * `SootDeviceProtocol.Enrollment` — bootstrap cert + token to
+      operational mTLS identity.
+    * `SootDeviceProtocol.Contract.Refresh` — fetches and verifies the
+      contract bundle.
+    * `SootDeviceProtocol.MQTT.Client` — MQTT 5 transport.
+    * `SootDeviceProtocol.Shadow.Sync` — shadow reconciliation.
+    * `SootDeviceProtocol.Commands.Dispatcher` — command handling.
+    * `SootDeviceProtocol.Telemetry.Pipeline` — uploads Mobius history
+      and immediate rows as Arrow IPC batches.
 
-  1. **Identity / enrollment** — `SootDeviceProtocol.Enrollment`.
-  2. **Contract refresh** — `SootDeviceProtocol.Contract.Refresh`.
-  3. **MQTT transport** — `SootDeviceProtocol.MQTT.Client`.
-  4. **Shadow sync** — `SootDeviceProtocol.Shadow.Sync` (Phase D2).
-  5. **Commands + telemetry** — `SootDeviceProtocol.Commands.Dispatcher`
-     and `SootDeviceProtocol.Telemetry.Pipeline` (Phases D2/D3).
-
-  The library is intentionally lean: each component is a supervised
-  GenServer with a documented API, and they communicate through those
-  APIs rather than shared state.
-
-  See `DEVICE-SPEC.md` in the `soot` repo for the architecture
-  rationale and phase plan.
+  Each is a supervised GenServer with its own API;
+  `SootDeviceProtocol.Supervisor` starts them in order and wires
+  contract refresh to the telemetry pipeline. `SootDeviceProtocol.Storage`
+  persists identity, contract and upload progress across reboots.
   """
 end

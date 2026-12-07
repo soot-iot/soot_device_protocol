@@ -5,13 +5,13 @@ defmodule SootDeviceProtocol.HTTPClient do
     * `POST /enroll` with the bootstrap cert/key (mTLS).
     * `GET  /.well-known/soot/contract` and asset paths (mTLS, with the
       operational cert once enrolled).
-    * `POST /ingest/<stream>` with telemetry batches (Phase D3, mTLS).
+    * `POST /ingest/<stream>` with telemetry batches (mTLS).
 
   The behavior is small so a target with a constrained HTTP stack —
   e.g. a Nerves device using `Mint.HTTP` directly, or a constrained
   device using `:httpc` — can plug in. The default
   `SootDeviceProtocol.HTTPClient.HTTPC` implementation uses Erlang's
-  built-in `:httpc` so we don't ship a Finch/Mint dependency for D1.
+  built-in `:httpc` so no Finch/Mint dependency is needed.
 
   ## SSL options
 

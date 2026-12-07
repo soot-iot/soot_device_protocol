@@ -7,8 +7,8 @@ defmodule Mix.Tasks.SootDeviceProtocol.InstallTest do
     test "exposes the documented option schema" do
       info = Mix.Tasks.SootDeviceProtocol.Install.info([], nil)
       assert info.group == :soot
-      assert info.schema == [example: :boolean, yes: :boolean]
-      assert info.aliases == [y: :yes, e: :example]
+      assert info.schema == [yes: :boolean]
+      assert info.aliases == [y: :yes]
       assert info.composes == []
     end
   end

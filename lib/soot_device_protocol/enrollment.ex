@@ -50,13 +50,6 @@ defmodule SootDeviceProtocol.Enrollment do
     ]
   end
 
-  @keys [
-    :operational_cert_pem,
-    :operational_chain_pem,
-    :operational_key_pem,
-    :device_id
-  ]
-
   # ─── client API ──────────────────────────────────────────────────────
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -107,6 +100,25 @@ defmodule SootDeviceProtocol.Enrollment do
          {:ok, chain} <- Storage.get(storage, :operational_chain_pem),
          {:ok, device_id} <- Storage.get(storage, :device_id) do
       {:ok, %{cert_pem: cert, key_pem: key, chain_pem: chain, device_id: device_id}}
+    end
+  end
+
+  @doc """
+  TLS client options for a request made as this device: the given
+  `:cert_pem` / `:key_pem` when both are set, otherwise the operational
+  identity persisted in `storage` by enrollment, read at call time so a
+  component started before enrollment finished picks the identity up on
+  its next request. Returns `[]` when there is neither.
+  """
+  @spec client_identity(Storage.binding(), String.t() | nil, String.t() | nil) :: keyword()
+  def client_identity(_storage, cert_pem, key_pem)
+      when is_binary(cert_pem) and is_binary(key_pem),
+      do: [cert_pem: cert_pem, key_pem: key_pem]
+
+  def client_identity(storage, _cert_pem, _key_pem) do
+    case read_identity(storage) do
+      {:ok, %{cert_pem: cert_pem, key_pem: key_pem}} -> [cert_pem: cert_pem, key_pem: key_pem]
+      _ -> []
     end
   end
 
@@ -305,7 +317,4 @@ defmodule SootDeviceProtocol.Enrollment do
       :error -> nil
     end
   end
-
-  @doc false
-  def storage_keys, do: @keys
 end

@@ -2,7 +2,7 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   @moduledoc """
   Production MQTT transport over the `:emqtt` Erlang client.
 
-  Pulled in only when the operator added `{:emqtt, "~> 1.14"}` to their
+  Pulled in only when the operator added `{:emqtt, "~> 1.16"}` to their
   app's deps (`:emqtt` is an `optional: true` dep). Compile-time
   `Code.ensure_loaded?/1` guards keep the rest of the library usable
   without it.

@@ -1,19 +1,23 @@
 defmodule SootDeviceProtocol.Supervisor do
   @moduledoc """
-  `:rest_for_one` supervisor that brings up the device-side runtime in
-  the order required by the spec:
+  `:rest_for_one` supervisor that brings up the device-side runtime:
 
-      ├─ Storage              (operator-supplied; not started here)
-      ├─ Enrollment           (blocks the rest until we have an op cert)
+      ├─ Enrollment
       ├─ MQTT.Client
       ├─ Contract.Refresh
-      ├─ Shadow.Sync          (Phase D2)
-      ├─ Commands.Dispatcher  (Phase D2)
-      └─ Telemetry.Pipeline   (Phase D3)
+      ├─ Shadow.Sync
+      ├─ Commands.Dispatcher
+      └─ Telemetry.Pipeline
 
-  Phase D1 wires Storage / Enrollment / MQTT / Contract.Refresh; the
-  shadow / commands / telemetry slots are kept as no-ops here so the
-  later phases can drop in without a tree refactor.
+  Storage is opened by the caller and passed in. Mobius, which the
+  telemetry pipeline reads from, is also the caller's to start (before
+  this supervisor) and is named through the pipeline's `:mobius` option.
+
+  When both the contract refresher and the telemetry pipeline are
+  configured they are wired to each other: a new contract bundle is
+  handed to the pipeline (`Telemetry.Pipeline.apply_contract/2`, after
+  any `:on_change` the caller supplied), and the pipeline's
+  `:on_contract_refresh` defaults to forcing a refresh.
 
   ## Options
 
@@ -22,11 +26,18 @@ defmodule SootDeviceProtocol.Supervisor do
     * `:enrollment`       — keyword passed to
                             `SootDeviceProtocol.Enrollment.start_link/1`.
     * `:mqtt`             — keyword passed to
-                            `SootDeviceProtocol.MQTT.Client.start_link/1`,
-                            or `:disabled` to skip the MQTT process.
+                            `SootDeviceProtocol.MQTT.Client.start_link/1`.
     * `:contract_refresh` — keyword passed to
-                            `SootDeviceProtocol.Contract.Refresh.start_link/1`,
-                            or `:disabled` to skip the refresh poller.
+                            `SootDeviceProtocol.Contract.Refresh.start_link/1`.
+    * `:shadow`           — keyword passed to
+                            `SootDeviceProtocol.Shadow.Sync.start_link/1`.
+    * `:commands`         — keyword passed to
+                            `SootDeviceProtocol.Commands.Dispatcher.start_link/1`.
+    * `:telemetry`        — keyword passed to
+                            `SootDeviceProtocol.Telemetry.Pipeline.start_link/1`.
+
+  Every component except enrollment is left out when its option is
+  absent, `nil` or `:disabled`.
   """
 
   use Supervisor
@@ -41,33 +52,60 @@ defmodule SootDeviceProtocol.Supervisor do
 
   @impl true
   def init(opts) do
+    Supervisor.init(children(opts), strategy: :rest_for_one)
+  end
+
+  @doc """
+  The `{module, opts}` children `start_link/1` would start for `opts`,
+  in start order, with storage and the contract/telemetry wiring filled
+  in. For hosts that run the components under a supervisor of their own.
+  """
+  @spec children(keyword()) :: [{module(), keyword()}]
+  def children(opts) do
     storage = Keyword.fetch!(opts, :storage)
+    {contract, telemetry} = wire(enabled(opts, :contract_refresh), enabled(opts, :telemetry))
 
-    enrollment_opts = Keyword.get(opts, :enrollment, []) |> Keyword.put_new(:storage, storage)
-
-    children =
-      []
-      |> add_child(Enrollment, enrollment_opts)
-      |> maybe_add(MQTT.Client, Keyword.get(opts, :mqtt))
-      |> maybe_add_with_storage(Contract.Refresh, Keyword.get(opts, :contract_refresh), storage)
-      |> maybe_add_with_storage(Shadow.Sync, Keyword.get(opts, :shadow), storage)
-      |> maybe_add(Commands.Dispatcher, Keyword.get(opts, :commands))
-      |> maybe_add_with_storage(Telemetry.Pipeline, Keyword.get(opts, :telemetry), storage)
-      |> Enum.reverse()
-
-    Supervisor.init(children, strategy: :rest_for_one)
+    [
+      {Enrollment, Keyword.get(opts, :enrollment, [])},
+      {MQTT.Client, enabled(opts, :mqtt)},
+      {Contract.Refresh, contract},
+      {Shadow.Sync, enabled(opts, :shadow)},
+      {Commands.Dispatcher, enabled(opts, :commands)},
+      {Telemetry.Pipeline, telemetry}
+    ]
+    |> Enum.reject(fn {_mod, child_opts} -> is_nil(child_opts) end)
+    |> Enum.map(fn
+      {MQTT.Client, child_opts} -> {MQTT.Client, child_opts}
+      {Commands.Dispatcher, child_opts} -> {Commands.Dispatcher, child_opts}
+      {mod, child_opts} -> {mod, Keyword.put_new(child_opts, :storage, storage)}
+    end)
   end
 
-  defp add_child(acc, mod, opts), do: [{mod, opts} | acc]
-
-  defp maybe_add(acc, _mod, nil), do: acc
-  defp maybe_add(acc, _mod, :disabled), do: acc
-  defp maybe_add(acc, mod, opts), do: add_child(acc, mod, opts)
-
-  defp maybe_add_with_storage(acc, _mod, nil, _storage), do: acc
-  defp maybe_add_with_storage(acc, _mod, :disabled, _storage), do: acc
-
-  defp maybe_add_with_storage(acc, mod, opts, storage) do
-    add_child(acc, mod, Keyword.put_new(opts, :storage, storage))
+  defp enabled(opts, key) do
+    case Keyword.get(opts, key) do
+      :disabled -> nil
+      other -> other
+    end
   end
+
+  defp wire(contract, telemetry) when is_list(contract) and is_list(telemetry) do
+    refresher = Keyword.get(contract, :name, Contract.Refresh)
+    pipeline = Keyword.get(telemetry, :name, Telemetry.Pipeline)
+    on_change = Keyword.get(contract, :on_change)
+
+    contract =
+      Keyword.put(contract, :on_change, fn bundle ->
+        if on_change, do: on_change.(bundle)
+        Telemetry.Pipeline.apply_contract(pipeline, bundle)
+      end)
+
+    telemetry =
+      Keyword.put_new(telemetry, :on_contract_refresh, fn ->
+        Contract.Refresh.force_refresh(refresher)
+      end)
+
+    {contract, telemetry}
+  end
+
+  defp wire(contract, telemetry), do: {contract, telemetry}
 end

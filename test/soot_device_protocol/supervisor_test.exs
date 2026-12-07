@@ -110,6 +110,93 @@ defmodule SootDeviceProtocol.SupervisorTest do
     Supervisor.stop(sup)
   end
 
+  test "wires contract refresh and the telemetry pipeline to each other", ctx do
+    schema = %{fields: [%{name: "ts", type: "timestamp_us"}, %{name: "open", type: "bool"}]}
+
+    bundle =
+      PKI.build_bundle(ctx.ca, streams: [%{name: "door", fingerprint: "fp-door", schema: schema}])
+
+    url = "https://example.test/.well-known/soot/contract"
+
+    FakeHTTP.stub(ctx.http, :get, url, {200, [], bundle.manifest_json})
+
+    for {path, body} <- bundle.assets do
+      FakeHTTP.stub(ctx.http, :get, "#{url}/#{bundle.fingerprint}/#{path}", {200, [], body})
+    end
+
+    FakeHTTP.stub(ctx.http, :post, "https://example.test/ingest/door", {204, [], ""})
+
+    test = self()
+    refresher = :"refresh_#{System.unique_integer([:positive])}"
+    pipeline = :"pipeline_#{System.unique_integer([:positive])}"
+    http = [http_client: FakeHTTP, http_opts: [agent: ctx.http]]
+
+    {:ok, sup} =
+      SootDeviceProtocol.Supervisor.start_link(
+        name: nil,
+        storage: ctx.storage,
+        enrollment: [enroll_url: @enroll_url, auto_enroll: false, name: nil] ++ http,
+        contract_refresh:
+          [
+            url: url,
+            trust_pems: [ctx.ca.cert_pem],
+            auto_refresh: false,
+            on_change: fn bundle -> send(test, {:on_change, bundle.fingerprint}) end,
+            name: refresher
+          ] ++ http,
+        telemetry:
+          [
+            base_url: "https://example.test",
+            auto_flush?: false,
+            streams: [{"door", %{mode: :immediate}}],
+            name: pipeline
+          ] ++ http
+      )
+
+    # No contract yet: flushing asks the refresher, which fetches the
+    # bundle and hands it to the pipeline.
+    assert {:ok, 1} = Telemetry.Pipeline.report(pipeline, "door", %{open: true})
+    assert %{"door" => :awaiting_contract} = Telemetry.Pipeline.flush(pipeline)
+
+    fingerprint = bundle.fingerprint
+    assert_receive {:on_change, ^fingerprint}, 2_000
+    assert {:ok, _} = Contract.Refresh.current(refresher)
+
+    assert %{"door" => {:ok, 1, 1}} = Telemetry.Pipeline.flush(pipeline)
+
+    post =
+      Enum.find(FakeHTTP.requests(ctx.http), &(&1.method == :post and &1.url =~ "/ingest/door"))
+
+    assert {"x-schema-fingerprint", "fp-door"} in post.headers
+
+    Supervisor.stop(sup)
+  end
+
+  test "children/1 lists the components in start order with storage filled in", ctx do
+    children =
+      SootDeviceProtocol.Supervisor.children(
+        storage: ctx.storage,
+        enrollment: [enroll_url: @enroll_url],
+        mqtt: [transport: TestTransport],
+        shadow: :disabled,
+        commands: [commands: []],
+        telemetry: [base_url: "https://example.test"]
+      )
+
+    assert [
+             {Enrollment, enrollment},
+             {MQTT.Client, mqtt},
+             {Commands.Dispatcher, _},
+             {Telemetry.Pipeline, telemetry}
+           ] =
+             children
+
+    assert enrollment[:storage] == ctx.storage
+    assert telemetry[:storage] == ctx.storage
+    refute Keyword.has_key?(mqtt, :storage)
+    refute Keyword.has_key?(telemetry, :on_contract_refresh)
+  end
+
   test "fails to start without :storage", _ctx do
     Process.flag(:trap_exit, true)
 

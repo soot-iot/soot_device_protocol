@@ -28,20 +28,25 @@ defmodule SootDeviceProtocol.Contract.Refresh do
     * `:on_change` — `(SootDeviceProtocol.Contract.Bundle.t() -> any())`
       callback, invoked synchronously on the GenServer process.
     * `:interval_ms` — refresh cadence (default `300_000`, 5 min).
-    * `:cert_pem` / `:key_pem` — operational mTLS material.
+    * `:cert_pem` / `:key_pem` — client identity for mTLS. Defaults to
+      the operational identity enrollment persisted in `:storage`, read
+      on every request.
     * `:http_client` / `:http_opts` — pluggable HTTP adapter.
 
   ## Programmatic refresh
 
-  `force_refresh/1` is the hook the telemetry pipeline calls when it
-  receives a 409 fingerprint-mismatch from the ingest endpoint: it
-  forces a fetch on the next loop iteration.
+  `force_refresh/1` is what the telemetry pipeline calls when a stream
+  has no schema yet or the ingest endpoint answers 409
+  fingerprint-mismatch. `SootDeviceProtocol.Supervisor` wires the two
+  together in both directions: the pipeline's `:on_contract_refresh`
+  to `force_refresh/1`, and this process's `:on_change` to
+  `SootDeviceProtocol.Telemetry.Pipeline.apply_contract/2`.
   """
 
   use GenServer
   require Logger
 
-  alias SootDeviceProtocol.{Backoff, Events, HTTPClient, Storage}
+  alias SootDeviceProtocol.{Backoff, Enrollment, Events, HTTPClient, Storage}
   alias SootDeviceProtocol.Contract.Bundle
 
   @default_interval_ms 300_000
@@ -249,12 +254,9 @@ defmodule SootDeviceProtocol.Contract.Refresh do
 
   defp http_get(state, url) do
     opts =
-      Keyword.merge(state.http_opts,
-        cert_pem: state.cert_pem,
-        key_pem: state.key_pem,
-        trust_pems: state.trust_pems,
-        client: state.http_client
-      )
+      state.http_opts
+      |> Keyword.merge(Enrollment.client_identity(state.storage, state.cert_pem, state.key_pem))
+      |> Keyword.merge(trust_pems: state.trust_pems, client: state.http_client)
 
     HTTPClient.request(:get, url, [{"accept", "application/json"}], <<>>, opts)
   end
