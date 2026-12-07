@@ -13,7 +13,10 @@ on:
 jobs:
   test:
     name: mix test (Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }})
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04: the optional emqtt dep pulls in quicer
+    # 0.2.15, whose bundled msquic does not compile with the GCC 15 of
+    # ubuntu-26.04 (-Werror=maybe-uninitialized in core/packet.h).
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

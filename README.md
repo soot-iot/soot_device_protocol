@@ -29,7 +29,10 @@ Not on Hex yet:
 
 It brings in [Mobius](https://github.com/mobius-home/mobius) and
 [arrow](https://github.com/lawik/arrow) (both pure Elixir, from GitHub).
-`emqtt` is optional and only needed for the real MQTT transport.
+`emqtt` is optional and only needed for the real MQTT transport. Building it
+compiles the `quicer` NIF from source (needs `cmake` and a C toolchain); with
+emqtt 1.16 / quicer 0.2.15 that works with GCC 13 and fails with GCC 15,
+which is why CI runs on `ubuntu-24.04`.
 
 ## Usage
 
