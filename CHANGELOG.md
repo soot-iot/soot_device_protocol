@@ -46,7 +46,8 @@ framework.
 * Telemetry retries are exact: a batch (rows and sequence range) is
   persisted before its first attempt and resent unchanged until the
   backend answers, across restarts; `400 invalid_body` and `413` drop
-  the batch. `Test.Ingest` follows the backend's replay rules
+  the batch. Verified against the real `SootTelemetry.Plug.Ingest`
+  (test-only dependency). `Test.Ingest` follows the backend's replay rules
   (identical retry acknowledged, overlap is 409).
 * Stale last values: a `:last_value` field is null (or its window
   skipped, when required) unless the metric was reported within

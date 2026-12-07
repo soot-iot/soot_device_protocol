@@ -221,7 +221,11 @@ and decodes what it received), `Backend` (a plug that enrolls, serves a signed
 contract bundle and ingests: enough backend to boot a device against) and
 `PlugHTTP` (an HTTP client that calls a plug in-process).
 
-`mix test` runs everything except two tagged integration suites:
+`mix test` includes `test/integration/backend_ingest_test.exs`, which runs the
+pipeline against the backend's real ingest endpoint, `SootTelemetry.Plug.Ingest`
+(soot_telemetry `main`, a test-only dependency): body validation against the
+schema, server-set columns, and the retry and replay rules. It excludes two
+tagged integration suites:
 
 * `mix test --only mqtt_broker` runs the MQTT client, shadow and commands
   against Mosquitto with client certificates required. It needs Docker and

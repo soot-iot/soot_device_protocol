@@ -96,6 +96,15 @@ defmodule SootDeviceProtocol.MixProject do
       # running `mix igniter.install soot_device_protocol`. The runtime
       # never references Igniter.
       {:igniter, "~> 0.9", optional: true},
+      # The real backend ingest endpoint, for
+      # test/integration/backend_ingest_test.exs: what the pipeline
+      # uploads must pass SootTelemetry.Plug.Ingest's validation and
+      # replay rules. Test-only; it never reaches a device.
+      {:soot_telemetry,
+       github: "soot-iot/soot_telemetry", branch: "main", only: :test, runtime: false},
+      # Ash policies (in soot_telemetry's resources) need a SAT solver;
+      # this one is pure Elixir.
+      {:simple_sat, "~> 0.1", only: :test, runtime: false},
       # Dev / test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
