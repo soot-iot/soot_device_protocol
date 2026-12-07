@@ -40,7 +40,9 @@ defmodule SootDeviceProtocol.Test.PlugHTTPTest do
                :post,
                "https://host.test/ingest/s",
                [{"x-sequence-start", "1"}],
-               "x", plug: {Ingest, agent: ingest})
+               "x",
+               plug: {Ingest, agent: ingest}
+             )
 
     assert {:ok, {200, _, _}} =
              PlugHTTP.request(:get, "https://host.test/", [], "", plug: {Echo, status: 200})
