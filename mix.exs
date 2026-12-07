@@ -88,6 +88,9 @@ defmodule SootDeviceProtocol.MixProject do
       # :emqtt transport, so a device that only uses the test transport
       # (or another implementation) need not pull it in.
       {:emqtt, "~> 1.16", optional: true},
+      # Optional codec for commands, actions and shadows the backend
+      # declares with `payload_format: :cbor` (SootDeviceProtocol.Payload).
+      {:cbor, "~> 1.0", optional: true},
       # Required by the SootDeviceProtocol.Test.Ingest fixture, which
       # ships in lib/ so downstream tests (soot_device, end-user
       # device tests) can use it through the path/hex dep.
@@ -102,6 +105,10 @@ defmodule SootDeviceProtocol.MixProject do
       # replay rules. Test-only; it never reaches a device.
       {:soot_telemetry,
        github: "soot-iot/soot_telemetry", branch: "main", only: :test, runtime: false},
+      # The backend's MQTT side, for test/integration/emqx_acl_test.exs:
+      # the broker ACL rules come from an ash_mqtt resource, and the
+      # test plays the backend with its runtime. Test-only.
+      {:ash_mqtt, github: "soot-iot/ash_mqtt", branch: "main", only: :test, runtime: false},
       # Ash policies (in soot_telemetry's resources) need a SAT solver;
       # this one is pure Elixir.
       {:simple_sat, "~> 0.1", only: :test, runtime: false},

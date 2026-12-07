@@ -12,7 +12,10 @@ defmodule SootDeviceProtocol.Test.PlugHTTP do
         ...
       )
 
-  TLS options are ignored.
+  There is no TLS: the trust options are ignored, and a `:cert_pem`
+  the caller would present as its client certificate is put in
+  `conn.private[:soot_client_cert_pem]`, where a test plug can read who
+  is calling.
   """
 
   @behaviour SootDeviceProtocol.HTTPClient
@@ -29,6 +32,7 @@ defmodule SootDeviceProtocol.Test.PlugHTTP do
       |> Map.update!(:req_headers, fn existing ->
         Enum.map(headers, fn {k, v} -> {String.downcase(k), v} end) ++ existing
       end)
+      |> Plug.Conn.put_private(:soot_client_cert_pem, Keyword.get(opts, :cert_pem))
       |> plug.call(plug.init(plug_opts))
 
     # Plug.Test delivers the response, and a `:sent` notice, to the

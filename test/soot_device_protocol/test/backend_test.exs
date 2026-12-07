@@ -26,7 +26,7 @@ defmodule SootDeviceProtocol.Test.BackendTest do
     ca = PKI.build_ca()
     {:ok, backend} = Backend.start(ca: ca, streams: [@door], token: "letmein")
     {:ok, storage} = Storage.Memory.open()
-    bootstrap = PKI.issue(ca, "/CN=bootstrap")
+    bootstrap = PKI.issue(ca, "/CN=DEV-42")
     http = [http_client: PlugHTTP, http_opts: [plug: {Backend, backend: backend}]]
 
     opts = [
@@ -40,7 +40,6 @@ defmodule SootDeviceProtocol.Test.BackendTest do
           bootstrap_cert: bootstrap.cert_pem,
           bootstrap_key: bootstrap.key_pem,
           trust_pems: [ca.cert_pem],
-          subject: "/CN=DEV-42",
           auto_enroll: false
         ] ++ http,
       contract_refresh:
@@ -60,15 +59,38 @@ defmodule SootDeviceProtocol.Test.BackendTest do
         ] ++ http
     ]
 
-    %{backend: backend, storage: storage, opts: opts}
+    %{backend: backend, storage: storage, opts: opts, ca: ca}
   end
 
   test "enroll, fetch the contract, upload", ctx do
     start_supervised!({SootDeviceProtocol.Supervisor, ctx.opts})
 
     assert {:ok, :enrolled} = Enrollment.ensure_enrolled(:backend_test_enrollment)
-    assert Backend.enrolled(ctx.backend) == ["DEV-42"]
-    assert {:ok, %{device_id: "DEV-42"}} = Enrollment.read_identity(ctx.storage)
+    tenant_id = Backend.tenant_id(ctx.backend)
+
+    assert [%{device_id: device_id, tenant_id: ^tenant_id, serial: "DEV-42"}] =
+             Backend.devices(ctx.backend)
+
+    assert Backend.enrolled(ctx.backend) == [device_id]
+
+    # the identity the real endpoint hands out: lower-case UUIDs, also
+    # in the certificate (subject and identity URI)
+    assert device_id =~
+             ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
+
+    assert {:ok, %{device_id: ^device_id, tenant_id: ^tenant_id} = identity} =
+             Enrollment.read_identity(ctx.storage)
+
+    assert {:ok, %{device_id: device_id, tenant_id: tenant_id}} ==
+             SootDeviceProtocol.Identity.from_certificate(identity.cert_pem)
+
+    {:ok, cert} = X509.Certificate.from_pem(identity.cert_pem)
+
+    assert X509.RDNSequence.to_string(X509.Certificate.subject(cert)) ==
+             "/O=#{tenant_id}/CN=#{device_id}"
+
+    assert identity.chain_pem == identity.cert_pem <> ctx.ca.cert_pem
+    assert {:ok, "DEV-42"} = Storage.get(ctx.storage, :serial)
 
     assert {:ok, :updated} = Contract.Refresh.refresh(:backend_test_contract)
 

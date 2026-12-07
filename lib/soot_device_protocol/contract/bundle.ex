@@ -17,9 +17,15 @@ defmodule SootDeviceProtocol.Contract.Bundle do
   in `assets`, the SHA-256 of each asset's bytes to match, and the
   manifest signature to verify against one of the CA public keys
   derived from a list of PEM-encoded trust certs.
+
+  The assets are read with `streams/1`, `commands/1`, `actions/1`,
+  `shadows/1`, `topics/1`, `broker/1`, `trust_chain/1` and
+  `crl_urls/1`; unknown keys are ignored, as the bundle format only
+  ever adds keys. Topic patterns are filled in with `render/2`.
   """
 
   alias SootDeviceProtocol.Contract.CanonicalJSON
+  alias SootDeviceProtocol.Payload
 
   defstruct [:manifest, :fingerprint, :assets]
 
@@ -69,10 +75,11 @@ defmodule SootDeviceProtocol.Contract.Bundle do
     3. The manifest signature verifies against one of `trust_pems`'s
        public keys.
 
-  `trust_pems` is a list of PEM strings containing CA certificates;
-  in production this comes from the previous bundle's
-  `pki/trust_chain.pem` asset (or, on first boot, from a trust file
-  burned into the firmware image).
+  `trust_pems` is a list of PEM strings containing CA certificates.
+  `SootDeviceProtocol.Contract.Refresh` passes
+  `SootDeviceProtocol.Trust.pems/2`: the anchors burned into the
+  firmware image plus the CA certificates of the last verified bundle's
+  `pki/trust_chain.pem`.
   """
   @spec verify(t(), [String.t()]) :: :ok | {:error, term()}
   def verify(%__MODULE__{} = bundle, trust_pems) when is_list(trust_pems) do
@@ -136,6 +143,272 @@ defmodule SootDeviceProtocol.Contract.Bundle do
        }}
     end
   end
+
+  @typedoc "A command (`commands.json`) or an action (`actions.json`)."
+  @type request :: %{
+          resource: String.t(),
+          name: String.t(),
+          topic: String.t(),
+          reply: boolean(),
+          reply_topic: String.t() | nil,
+          timeout: pos_integer(),
+          payload_format: Payload.format() | {:unknown, term()},
+          reply_format: Payload.format() | {:unknown, term()} | nil,
+          qos: 0 | 1 | 2,
+          acl: String.t() | nil
+        }
+
+  @typedoc "One shadow declaration of `shadow.json`."
+  @type shadow :: %{
+          resource: String.t(),
+          base: String.t(),
+          topics: %{
+            required(:desired | :delta | :reported | :get) => %{
+              topic: String.t(),
+              qos: 0 | 1 | 2,
+              retain: boolean()
+            }
+          },
+          payload_format: Payload.format() | {:unknown, term()},
+          desired_attributes: [String.t()],
+          reported_attributes: [String.t()],
+          acl: String.t() | nil
+        }
+
+  @doc """
+  The commands the backend may send this device (`commands.json`), over
+  all resources, ordered by resource then name. Topics still carry
+  their `:tenant_id` / `:device_id` placeholders; see `render/2`.
+  Entries without a name or topic are left out.
+  """
+  @spec commands(t()) :: [request()]
+  def commands(%__MODULE__{} = bundle), do: requests(bundle, "commands.json")
+
+  @doc """
+  The backend-served actions this device may call (`actions.json`), in
+  the same shape as `commands/1`.
+  """
+  @spec actions(t()) :: [request()]
+  def actions(%__MODULE__{} = bundle), do: requests(bundle, "actions.json")
+
+  @doc """
+  The plain topics of `topics.json`, over all resources. `direction` is
+  from the device's side: `:inbound` topics are subscribed to,
+  `:outbound` ones published.
+  """
+  @spec topics(t()) :: [
+          %{
+            resource: String.t(),
+            pattern: String.t(),
+            as: String.t() | nil,
+            direction: :inbound | :outbound | :bidirectional | nil,
+            qos: 0 | 1 | 2,
+            retain: boolean(),
+            payload_format: Payload.format() | {:unknown, term()},
+            acl: String.t() | nil
+          }
+        ]
+  def topics(%__MODULE__{} = bundle) do
+    for {resource, entries} <- per_resource(bundle, "topics.json"),
+        is_list(entries),
+        %{"pattern" => pattern} = entry <- entries,
+        is_binary(pattern) do
+      %{
+        resource: resource,
+        pattern: pattern,
+        as: entry["as"],
+        direction: direction(entry["direction"]),
+        qos: qos(entry["qos"]),
+        retain: entry["retain"] == true,
+        payload_format: format(entry["payload_format"]) || :json,
+        acl: entry["acl"]
+      }
+    end
+  end
+
+  @doc "The shadow declarations of `shadow.json`, ordered by resource."
+  @spec shadows(t()) :: [shadow()]
+  def shadows(%__MODULE__{} = bundle) do
+    for {resource, %{"base" => base} = entry} <- per_resource(bundle, "shadow.json"),
+        is_binary(base) do
+      default_qos = qos(entry["qos"])
+      retain = entry["retain"] == true
+      declared = if is_map(entry["topics"]), do: entry["topics"], else: %{}
+
+      topics =
+        for suffix <- [:desired, :delta, :reported, :get], into: %{} do
+          topic = Map.get(declared, Atom.to_string(suffix), %{})
+
+          {suffix,
+           %{
+             topic: string(topic["topic"]) || base <> "/" <> Atom.to_string(suffix),
+             qos: if(is_integer(topic["qos"]), do: qos(topic["qos"]), else: default_qos),
+             retain:
+               if(is_boolean(topic["retain"]),
+                 do: topic["retain"],
+                 else: retain and suffix in [:desired, :reported]
+               )
+           }}
+        end
+
+      %{
+        resource: resource,
+        base: base,
+        topics: topics,
+        payload_format: format(entry["payload_format"]) || :json,
+        desired_attributes: strings(entry["desired_attributes"]),
+        reported_attributes: strings(entry["reported_attributes"]),
+        acl: entry["acl"]
+      }
+    end
+  end
+
+  @doc """
+  How to reach the MQTT broker (`broker.json`), or `nil` when the bundle
+  does not say. The other values of that asset are fixed and are what
+  `SootDeviceProtocol.MQTT.Transport.EMQTT` does anyway: MQTT 5, the
+  enrolled client certificate, client id = device id, username = tenant
+  id.
+  """
+  @spec broker(t()) :: %{host: String.t(), port: pos_integer(), tls: boolean()} | nil
+  def broker(%__MODULE__{} = bundle) do
+    case json(bundle, "broker.json") do
+      %{"host" => host} = broker when is_binary(host) and host != "" ->
+        tls = broker["tls"] != false
+        default_port = if tls, do: 8883, else: 1883
+        port = if is_integer(broker["port"]), do: broker["port"], else: default_port
+        %{host: host, port: port, tls: tls}
+
+      _ ->
+        nil
+    end
+  end
+
+  @doc "The PEM text of `pki/trust_chain.pem`, or `nil`."
+  @spec trust_chain(t()) :: String.t() | nil
+  def trust_chain(%__MODULE__{assets: assets}) do
+    case Map.get(assets, "pki/trust_chain.pem") do
+      pem when is_binary(pem) and pem != "" -> pem
+      _ -> nil
+    end
+  end
+
+  @doc """
+  The URLs of `pki/crl_url.txt`, where the trust-chain authorities
+  publish their CRLs. Nothing in this library fetches them (see
+  `SootDeviceProtocol.Trust`).
+  """
+  @spec crl_urls(t()) :: [String.t()]
+  def crl_urls(%__MODULE__{assets: assets}) do
+    assets
+    |> Map.get("pki/crl_url.txt", "")
+    |> String.split("\n", trim: true)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  @doc """
+  Fill the `:tenant_id` and `:device_id` placeholders of a topic pattern
+  with the device's identity. MQTT wildcards (`+`, `#`) pass through.
+
+      iex> SootDeviceProtocol.Contract.Bundle.render(
+      ...>   "tenants/:tenant_id/devices/:device_id/cmd/ping/reply/+",
+      ...>   %{tenant_id: "t1", device_id: "d1"}
+      ...> )
+      {:ok, "tenants/t1/devices/d1/cmd/ping/reply/+"}
+
+  A pattern with any other placeholder is `{:error,
+  {:unknown_placeholder, name}}`: there is nothing to fill it with.
+  """
+  @spec render(String.t(), %{
+          required(:tenant_id) => String.t(),
+          required(:device_id) => String.t(),
+          optional(any()) => any()
+        }) ::
+          {:ok, String.t()} | {:error, term()}
+  def render(pattern, %{tenant_id: tenant_id, device_id: device_id})
+      when is_binary(pattern) and is_binary(tenant_id) and is_binary(device_id) do
+    pattern
+    |> String.split("/")
+    |> Enum.reduce_while([], fn
+      ":tenant_id", acc -> {:cont, [tenant_id | acc]}
+      ":device_id", acc -> {:cont, [device_id | acc]}
+      ":" <> name, _acc -> {:halt, {:error, {:unknown_placeholder, name}}}
+      segment, acc -> {:cont, [segment | acc]}
+    end)
+    |> case do
+      {:error, _} = err -> err
+      segments -> {:ok, segments |> Enum.reverse() |> Enum.join("/")}
+    end
+  end
+
+  def render(_pattern, _identity), do: {:error, :no_identity}
+
+  defp requests(bundle, asset) do
+    for {resource, entries} <- per_resource(bundle, asset),
+        is_list(entries),
+        %{"name" => name, "topic" => topic} = entry <- entries,
+        is_binary(name) and is_binary(topic) do
+      reply = entry["reply"] == true
+      payload_format = format(entry["payload_format"]) || :json
+
+      %{
+        resource: resource,
+        name: name,
+        topic: topic,
+        reply: reply,
+        reply_topic: if(reply, do: string(entry["reply_topic"]) || topic <> "/reply/+"),
+        timeout: if(is_integer(entry["timeout"]), do: entry["timeout"], else: 5_000),
+        payload_format: payload_format,
+        reply_format:
+          if(reply, do: format(entry["reply_format"]) || default_reply(payload_format)),
+        qos: qos(entry["qos"]),
+        acl: entry["acl"]
+      }
+    end
+  end
+
+  defp default_reply(:empty), do: :opaque
+  defp default_reply(format), do: format
+
+  defp per_resource(bundle, asset) do
+    case json(bundle, asset) do
+      map when is_map(map) -> Enum.sort_by(map, &elem(&1, 0))
+      _ -> []
+    end
+  end
+
+  defp json(%__MODULE__{assets: assets}, asset) do
+    with {:ok, body} <- Map.fetch(assets, asset),
+         {:ok, decoded} <- Jason.decode(body) do
+      decoded
+    else
+      _ -> nil
+    end
+  end
+
+  defp format(nil), do: nil
+
+  defp format(name) do
+    case Payload.parse(name) do
+      {:ok, format} -> format
+      :error -> {:unknown, name}
+    end
+  end
+
+  defp qos(qos) when qos in [0, 1, 2], do: qos
+  defp qos(_other), do: 1
+
+  defp direction("inbound"), do: :inbound
+  defp direction("outbound"), do: :outbound
+  defp direction("bidirectional"), do: :bidirectional
+  defp direction(_other), do: nil
+
+  defp string(value) when is_binary(value) and value != "", do: value
+  defp string(_other), do: nil
+
+  defp strings(list) when is_list(list), do: Enum.filter(list, &is_binary/1)
+  defp strings(_other), do: []
 
   # ─── verification steps ──────────────────────────────────────────────
 

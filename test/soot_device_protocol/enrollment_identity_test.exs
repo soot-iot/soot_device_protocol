@@ -14,7 +14,8 @@ defmodule SootDeviceProtocol.EnrollmentIdentityTest do
           operational_cert_pem: "OC",
           operational_key_pem: "OK",
           operational_chain_pem: "CH",
-          device_id: "d"
+          device_id: "d",
+          tenant_id: "t"
         ],
         do: Storage.put(storage, key, value)
 

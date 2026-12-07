@@ -3,6 +3,17 @@ defmodule SootDeviceProtocol.Contract.Refresh do
   Periodically polls `/.well-known/soot/contract`, verifies the manifest
   against the trust chain, and notifies a callback on every change.
 
+  ## Trust
+
+  A bundle's signature, and the server it is fetched from, are checked
+  against `SootDeviceProtocol.Trust.pems/2`: the `:trust_pems` this
+  process was started with (the bootstrap anchors, always trusted) plus
+  the CA certificates of the last verified bundle's
+  `pki/trust_chain.pem`. A bundle that verifies replaces that learned
+  set with its own trust chain, which is how the backend rotates its
+  CA; a bundle that does not verify changes nothing. See
+  `SootDeviceProtocol.Trust` for the rule and its limits.
+
   ## Lifecycle
 
     * On `start_link/1` the GenServer reads any cached bundle from
@@ -12,7 +23,8 @@ defmodule SootDeviceProtocol.Contract.Refresh do
       assets are pulled.
     * On a fingerprint change the process pulls every asset listed in
       `manifest.assets`, verifies the assembled bundle against the
-      configured trust PEMs, persists it, and invokes `:on_change`.
+      trusted CA certificates, persists it, records its trust chain,
+      and invokes `:on_change`.
 
   Verification failures (signature mismatch, asset hash mismatch,
   network errors) keep the cached bundle in place; the next refresh
@@ -23,8 +35,7 @@ defmodule SootDeviceProtocol.Contract.Refresh do
     * `:url` — base URL of the manifest endpoint (no trailing slash);
       e.g. `"https://soot.example.com/.well-known/soot/contract"`.
     * `:storage` — `t:SootDeviceProtocol.Storage.binding/0` for cache.
-    * `:trust_pems` — list of PEMs that any of which must verify the
-      bundle's signature.
+    * `:trust_pems` — the bootstrap trust anchors, a list of PEMs.
     * `:on_change` — `(SootDeviceProtocol.Contract.Bundle.t() -> any())`
       callback, invoked synchronously on the GenServer process.
     * `:interval_ms` — refresh cadence (default `300_000`, 5 min).
@@ -40,13 +51,16 @@ defmodule SootDeviceProtocol.Contract.Refresh do
   fingerprint-mismatch. `SootDeviceProtocol.Supervisor` wires the two
   together in both directions: the pipeline's `:on_contract_refresh`
   to `force_refresh/1`, and this process's `:on_change` to
-  `SootDeviceProtocol.Telemetry.Pipeline.apply_contract/2`.
+  `SootDeviceProtocol.Telemetry.Pipeline.apply_contract/2`. It also
+  hands every new bundle to the shadow, the command dispatcher and the
+  action caller, and tells the MQTT client to look at its connection
+  (the bundle may name another broker).
   """
 
   use GenServer
   require Logger
 
-  alias SootDeviceProtocol.{Backoff, Enrollment, Events, HTTPClient, Storage}
+  alias SootDeviceProtocol.{Backoff, Enrollment, Events, HTTPClient, Storage, Trust}
   alias SootDeviceProtocol.Contract.Bundle
 
   @default_interval_ms 300_000
@@ -193,7 +207,7 @@ defmodule SootDeviceProtocol.Contract.Refresh do
   defp attempt_apply_bundle(state, %Bundle{} = bundle) do
     case fetch_assets(state, bundle) do
       {:ok, bundle} ->
-        case Bundle.verify(bundle, state.trust_pems) do
+        case Bundle.verify(bundle, Trust.pems(state.storage, state.trust_pems)) do
           :ok ->
             {:ok, :updated, bundle}
 
@@ -214,6 +228,9 @@ defmodule SootDeviceProtocol.Contract.Refresh do
 
   defp apply_outcome({:ok, :updated, %Bundle{} = bundle}, state) do
     persist(state.storage, bundle)
+    # Only now, after the bundle verified against what was trusted
+    # before it arrived.
+    _ = Trust.learn(state.storage, bundle)
     invoke_on_change(state.on_change, bundle)
 
     {{:ok, :updated},
@@ -258,7 +275,10 @@ defmodule SootDeviceProtocol.Contract.Refresh do
     opts =
       state.http_opts
       |> Keyword.merge(Enrollment.client_identity(state.storage, state.cert_pem, state.key_pem))
-      |> Keyword.merge(trust_pems: state.trust_pems, client: state.http_client)
+      |> Keyword.merge(
+        trust_pems: Trust.pems(state.storage, state.trust_pems),
+        client: state.http_client
+      )
 
     HTTPClient.request(:get, url, [{"accept", "application/json"}], <<>>, opts)
   end

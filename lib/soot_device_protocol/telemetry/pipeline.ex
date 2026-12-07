@@ -191,7 +191,9 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     * `:on_contract_refresh` — zero-arity function.
     * `:cert_pem` / `:key_pem` — client identity; defaults to the
       operational identity enrollment persisted in `:storage`.
-    * `:trust_pems`, `:http_client`, `:http_opts`.
+    * `:trust_pems` — bootstrap trust anchors; the ones learned from
+      contract bundles (`SootDeviceProtocol.Trust`) are added.
+    * `:http_client`, `:http_opts`.
     * `:settle_s` — how long after a window ends before it is read
       (default 2 s, to let Mobius take the closing snapshot).
     * `:sequence_block` — how many sequence numbers an immediate stream
@@ -211,7 +213,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   require Logger
 
   alias SootDeviceProtocol.Contract.Bundle
-  alias SootDeviceProtocol.{Enrollment, Events, HTTPClient, Storage}
+  alias SootDeviceProtocol.{Enrollment, Events, HTTPClient, Storage, Trust}
   alias SootDeviceProtocol.Telemetry.{Clock, Descriptor, Encoder, MobiusReader, Outbox, Windows}
 
   @default_tick_interval_ms 5_000
@@ -1026,7 +1028,10 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     opts =
       state.http_opts
       |> Keyword.merge(Enrollment.client_identity(state.storage, state.cert_pem, state.key_pem))
-      |> Keyword.merge(trust_pems: state.trust_pems, client: state.http_client)
+      |> Keyword.merge(
+        trust_pems: Trust.pems(state.storage, state.trust_pems),
+        client: state.http_client
+      )
 
     case HTTPClient.request(:post, url, headers, body, opts) do
       {:ok, {status, resp_headers, resp_body}} ->

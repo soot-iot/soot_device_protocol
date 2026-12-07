@@ -46,6 +46,7 @@ defmodule SootDeviceProtocol.EnrollmentRetryTest do
       "certificate_pem" => issued.cert_pem,
       "chain_pem" => issued.cert_pem,
       "device_id" => "device-retry",
+      "tenant_id" => "tenant-retry",
       "state" => "operational"
     }
 

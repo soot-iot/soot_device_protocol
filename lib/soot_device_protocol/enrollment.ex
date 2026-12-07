@@ -10,12 +10,33 @@ defmodule SootDeviceProtocol.Enrollment do
        storage binding.
     2. If the storage already holds an operational cert + key pair the
        process boots into the `:enrolled` state and is a no-op.
-    3. Otherwise it generates a fresh EC keypair, builds a CSR with
-       the configured subject, and POSTs it to `:enroll_url` while
-       presenting the bootstrap cert/key at the TLS layer.
+    3. Otherwise it generates a fresh EC keypair, builds a CSR, and
+       POSTs it to `:enroll_url` while presenting the bootstrap
+       cert/key at the TLS layer. The backend decides what the
+       certificate says: it ignores the CSR's subject and issues
+       `/O=<tenant_id>/CN=<device_id>` with the identity URI
+       `urn:soot:tenant:<tenant_id>:device:<device_id>`, so the CSR
+       carries only the public key (its subject is a fixed
+       `/CN=soot-device`).
     4. On a 200 response it persists `operational_cert_pem`,
-       `operational_chain_pem`, `operational_key_pem`, and
-       `device_id` to storage.
+       `operational_chain_pem`, `operational_key_pem`, `device_id`,
+       `tenant_id` and (when the response has one) `serial` to storage.
+
+  ## Identity
+
+  `device_id` and `tenant_id` are the backend's UUIDs for this device
+  and its tenant, stored in lower case. They fill the topic patterns of
+  the contract bundle and are the MQTT client id and username
+  (`SootDeviceProtocol.Identity`). `read_identity/1` returns them with
+  the certificate.
+
+  A device enrolled by an earlier version of this library has no
+  `tenant_id` in storage. It is then read from the operational
+  certificate (`SootDeviceProtocol.Identity.from_certificate/1`), and
+  this process writes it to storage when it starts. If the certificate
+  does not name the tenant either, `tenant_id` is `nil` and the device
+  cannot use MQTT until it is enrolled again (delete the operational
+  keys from storage and give it a new enrollment token).
 
   A failed attempt (backend unreachable, token refused, bootstrap
   credentials missing) is logged and retried with capped exponential
@@ -25,6 +46,11 @@ defmodule SootDeviceProtocol.Enrollment do
   so they start working once enrollment has succeeded. `auto_enroll:
   false` leaves the first attempt to `ensure_enrolled/1`.
 
+  `:on_enrolled`, a zero-arity function, is called once enrollment has
+  succeeded (not when the device was already enrolled at start).
+  `SootDeviceProtocol.Supervisor` uses it to tell the MQTT components
+  that there is an identity now.
+
   The enrollment request is made over TLS with the bootstrap
   certificate; the server is verified against `:trust_pems` and by host
   name (`SootDeviceProtocol.TLS`).
@@ -33,7 +59,7 @@ defmodule SootDeviceProtocol.Enrollment do
   use GenServer
   require Logger
 
-  alias SootDeviceProtocol.{Backoff, Events, HTTPClient, Storage}
+  alias SootDeviceProtocol.{Backoff, Events, HTTPClient, Identity, Storage}
 
   @type state :: :unenrolled | :enrolled
 
@@ -46,9 +72,9 @@ defmodule SootDeviceProtocol.Enrollment do
       :bootstrap_cert,
       :bootstrap_key,
       :trust_pems,
-      :subject,
       :http_client,
       :http_opts,
+      :on_enrolled,
       :status,
       :device_id,
       :backoff,
@@ -72,16 +98,17 @@ defmodule SootDeviceProtocol.Enrollment do
   @spec ensure_enrolled(GenServer.server()) :: {:ok, state()} | {:error, term()}
   def ensure_enrolled(server \\ __MODULE__), do: GenServer.call(server, :ensure_enrolled, 30_000)
 
+  @typedoc "What enrollment left in storage. `tenant_id` is `nil` only for a legacy enrollment whose certificate does not name the tenant."
+  @type identity :: %{
+          cert_pem: String.t(),
+          key_pem: String.t(),
+          chain_pem: String.t(),
+          device_id: String.t(),
+          tenant_id: String.t() | nil
+        }
+
   @doc "Read the operational identity for downstream components."
-  @spec operational_identity(GenServer.server()) ::
-          {:ok,
-           %{
-             cert_pem: String.t(),
-             key_pem: String.t(),
-             chain_pem: String.t(),
-             device_id: String.t()
-           }}
-          | :error
+  @spec operational_identity(GenServer.server()) :: {:ok, identity()} | :error
   def operational_identity(server \\ __MODULE__),
     do: GenServer.call(server, :operational_identity)
 
@@ -91,21 +118,37 @@ defmodule SootDeviceProtocol.Enrollment do
   by other components (e.g. the MQTT client supervisor) when they only
   need read-only access to the identity material.
   """
-  @spec read_identity(Storage.binding()) ::
-          {:ok,
-           %{
-             cert_pem: String.t(),
-             key_pem: String.t(),
-             chain_pem: String.t(),
-             device_id: String.t()
-           }}
-          | :error
+  @spec read_identity(Storage.binding()) :: {:ok, identity()} | :error
   def read_identity(storage) do
     with {:ok, cert} <- Storage.get(storage, :operational_cert_pem),
          {:ok, key} <- Storage.get(storage, :operational_key_pem),
          {:ok, chain} <- Storage.get(storage, :operational_chain_pem),
-         {:ok, device_id} <- Storage.get(storage, :device_id) do
-      {:ok, %{cert_pem: cert, key_pem: key, chain_pem: chain, device_id: device_id}}
+         {:ok, ids} <- stored_ids(storage, cert) do
+      {:ok, Map.merge(%{cert_pem: cert, key_pem: key, chain_pem: chain}, ids)}
+    end
+  end
+
+  # What enrollment stored, completed from the certificate for a device
+  # enrolled before the tenant id was stored.
+  defp stored_ids(storage, cert_pem) do
+    case {stored(storage, :device_id), stored(storage, :tenant_id)} do
+      {device_id, tenant_id} when is_binary(device_id) and is_binary(tenant_id) ->
+        {:ok,
+         %{device_id: Identity.normalize(device_id), tenant_id: Identity.normalize(tenant_id)}}
+
+      {device_id, _missing} ->
+        case Identity.from_certificate(cert_pem) do
+          {:ok, ids} -> {:ok, ids}
+          :error when is_binary(device_id) -> {:ok, %{device_id: device_id, tenant_id: nil}}
+          :error -> :error
+        end
+    end
+  end
+
+  defp stored(storage, key) do
+    case Storage.get(storage, key) do
+      {:ok, value} when is_binary(value) and value != "" -> value
+      _ -> nil
     end
   end
 
@@ -148,11 +191,11 @@ defmodule SootDeviceProtocol.Enrollment do
       bootstrap_cert: Keyword.get(opts, :bootstrap_cert),
       bootstrap_key: Keyword.get(opts, :bootstrap_key),
       trust_pems: Keyword.get(opts, :trust_pems, []),
-      subject: Keyword.get(opts, :subject, "/CN=device"),
       http_client: Keyword.get(opts, :http_client, HTTPClient.HTTPC),
       http_opts: Keyword.get(opts, :http_opts, []),
+      on_enrolled: Keyword.get(opts, :on_enrolled),
       status: detect_status(storage),
-      device_id: detect_device_id(storage),
+      device_id: migrate_identity(storage),
       backoff: backoff
     }
 
@@ -210,10 +253,12 @@ defmodule SootDeviceProtocol.Enrollment do
 
   defp run_enroll(%State{} = state) do
     with :ok <- ensure_inputs(state),
-         {private, csr_pem} <- generate_csr(state),
+         {private, csr_pem} <- generate_csr(),
          {:ok, response} <- post_enroll(state, csr_pem),
          {:ok, decoded} <- decode_response(response),
          :ok <- persist_identity(state.storage, private, decoded) do
+      notify_enrolled(state.on_enrolled)
+
       {:ok,
        %{
          state
@@ -227,14 +272,28 @@ defmodule SootDeviceProtocol.Enrollment do
     end
   end
 
+  defp notify_enrolled(nil), do: :ok
+
+  defp notify_enrolled(fun) when is_function(fun, 0) do
+    fun.()
+    :ok
+  rescue
+    error ->
+      Logger.error("soot_device_protocol on_enrolled callback raised: #{inspect(error)}")
+      :ok
+  end
+
   defp ensure_inputs(%State{enrollment_token: nil}), do: {:error, :missing_enrollment_token}
   defp ensure_inputs(%State{bootstrap_cert: nil}), do: {:error, :missing_bootstrap_cert}
   defp ensure_inputs(%State{bootstrap_key: nil}), do: {:error, :missing_bootstrap_key}
   defp ensure_inputs(_state), do: :ok
 
-  defp generate_csr(%State{subject: subject}) do
+  # The backend takes only the public key from the CSR.
+  @csr_subject "/CN=soot-device"
+
+  defp generate_csr do
     private = X509.PrivateKey.new_ec(:secp256r1)
-    csr = X509.CSR.new(private, subject)
+    csr = X509.CSR.new(private, @csr_subject)
     csr_pem = X509.CSR.to_pem(csr)
     {private, csr_pem}
   end
@@ -273,17 +332,24 @@ defmodule SootDeviceProtocol.Enrollment do
        %{
          "certificate_pem" => cert,
          "chain_pem" => chain,
-         "device_id" => device_id,
-         "state" => server_state
-       }}
-      when is_binary(cert) and is_binary(chain) and is_binary(device_id) ->
-        {:ok,
-         %{
-           cert_pem: cert,
-           chain_pem: chain,
-           device_id: device_id,
-           server_state: server_state
-         }}
+         "device_id" => device_id
+       } = body}
+      when is_binary(cert) and is_binary(chain) and is_binary(device_id) and device_id != "" ->
+        case response_tenant(body, cert) do
+          {:ok, tenant_id} ->
+            {:ok,
+             %{
+               cert_pem: cert,
+               chain_pem: chain,
+               device_id: Identity.normalize(device_id),
+               tenant_id: tenant_id,
+               serial: body["serial"],
+               server_state: body["state"]
+             }}
+
+          :error ->
+            {:error, :enroll_response_without_tenant}
+        end
 
       {:ok, _} ->
         {:error, :invalid_enroll_response_shape}
@@ -291,6 +357,16 @@ defmodule SootDeviceProtocol.Enrollment do
       {:error, reason} ->
         {:error, {:invalid_enroll_response_json, reason}}
     end
+  end
+
+  # A backend that does not send `tenant_id` (soot_core before the
+  # field was added) still names the tenant in the certificate.
+  defp response_tenant(%{"tenant_id" => tenant_id}, _cert)
+       when is_binary(tenant_id) and tenant_id != "",
+       do: {:ok, Identity.normalize(tenant_id)}
+
+  defp response_tenant(_body, cert) do
+    with {:ok, %{tenant_id: tenant_id}} <- Identity.from_certificate(cert), do: {:ok, tenant_id}
   end
 
   defp decode_error_body(body) when is_binary(body) do
@@ -305,10 +381,19 @@ defmodule SootDeviceProtocol.Enrollment do
 
     with :ok <- Storage.put(storage, :operational_cert_pem, decoded.cert_pem),
          :ok <- Storage.put(storage, :operational_chain_pem, decoded.chain_pem),
-         :ok <- Storage.put(storage, :operational_key_pem, key_pem) do
+         :ok <- Storage.put(storage, :operational_key_pem, key_pem),
+         :ok <- Storage.put(storage, :tenant_id, decoded.tenant_id),
+         :ok <- put_present(storage, :serial, decoded.serial) do
+      # Last: `read_identity/1` needs it, so a half-written identity
+      # does not count as enrolled.
       Storage.put(storage, :device_id, decoded.device_id)
     end
   end
+
+  defp put_present(storage, key, value) when is_binary(value),
+    do: Storage.put(storage, key, value)
+
+  defp put_present(_storage, _key, _value), do: :ok
 
   defp detect_status(storage) do
     case read_identity(storage) do
@@ -317,10 +402,28 @@ defmodule SootDeviceProtocol.Enrollment do
     end
   end
 
-  defp detect_device_id(storage) do
-    case Storage.get(storage, :device_id) do
-      {:ok, id} -> id
-      :error -> nil
+  # Writes the ids of a legacy enrollment (no tenant id in storage) back
+  # once they have been read from the certificate. Returns the device id.
+  defp migrate_identity(storage) do
+    case read_identity(storage) do
+      {:ok, %{device_id: device_id, tenant_id: tenant_id}} ->
+        if is_binary(tenant_id) and stored(storage, :tenant_id) != tenant_id do
+          _ = Storage.put(storage, :tenant_id, tenant_id)
+          _ = Storage.put(storage, :device_id, device_id)
+        end
+
+        if is_nil(tenant_id) do
+          Logger.error(
+            "soot_device_protocol: the stored enrollment names no tenant and the operational " <>
+              "certificate has no identity URI; MQTT will not connect until the device is " <>
+              "enrolled again"
+          )
+        end
+
+        device_id
+
+      :error ->
+        nil
     end
   end
 end
