@@ -223,4 +223,21 @@ defmodule SootDeviceProtocol.Shadow.SyncTest do
 
     assert Jason.decode!(payload) == %{"firmware_version" => "0.4.2", "uptime" => 7}
   end
+
+  test "handlers given under atom keys at start are called", ctx do
+    {:ok, sync} =
+      Sync.start_link(
+        base_topic: @base,
+        mqtt_client: ctx.mqtt,
+        storage: ctx.storage,
+        handlers: %{led: fn value, _meta -> if value == "on", do: :ok, else: {:error, :no} end},
+        name: nil
+      )
+
+    TestTransport.deliver(ctx.transport, Message.new(@base <> "/desired", ~s({"led":"on"})))
+    TestTransport.deliver(ctx.transport, Message.new(@base <> "/delta", ~s({"led":"dim"})))
+    _ = Client.connected?(ctx.mqtt)
+
+    assert Sync.current(sync) == %{"led" => "on"}
+  end
 end

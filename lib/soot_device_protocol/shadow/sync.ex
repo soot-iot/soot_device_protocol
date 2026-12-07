@@ -112,7 +112,11 @@ defmodule SootDeviceProtocol.Shadow.Sync do
     mqtt = Keyword.fetch!(opts, :mqtt_client)
     storage = Keyword.fetch!(opts, :storage)
 
-    handlers = Keyword.get(opts, :handlers, %{}) |> Map.new()
+    # Keys arrive as strings from JSON; handlers may be registered
+    # under atoms.
+    handlers =
+      opts |> Keyword.get(:handlers, %{}) |> Map.new(fn {k, v} -> {normalize_key(k), v} end)
+
     qos = Keyword.get(opts, :qos, 1)
     retain = Keyword.get(opts, :retain, false)
 

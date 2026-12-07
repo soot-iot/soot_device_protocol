@@ -83,6 +83,9 @@ framework.
   emqtt rejects (`{:bad_property, "Correlation-Data"}`): command replies
   and anything with a content type or response topic crashed the client.
 * A lost MQTT connection was only logged.
+* Shadow handlers passed at start under atom keys (as the `soot_device`
+  DSL passes them) were never called; desired values were accepted
+  unchecked.
 
 ### Removed (before release)
 

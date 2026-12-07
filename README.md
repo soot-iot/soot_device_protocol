@@ -81,7 +81,7 @@ children = [
    shadow: [
      base_topic: "tenants/acme/devices/ACME-EU-WIDGET-0001-000001/shadow",
      mqtt_client: SootDeviceProtocol.MQTT.Client,
-     handlers: %{"led" => fn value, _meta -> MyApp.Led.set(value) end}
+     handlers: %{led: fn value, _meta -> MyApp.Led.set(value) end}
    ],
    telemetry: [
      base_url: "https://soot.example.com",
