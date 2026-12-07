@@ -66,16 +66,21 @@ defmodule SootDeviceProtocol.HTTPClient.HTTPC do
     else
       cacerts = Enum.flat_map(trust_pems, &decode_cert_chain/1)
 
-      [
-        cert: decode_cert!(cert_pem),
-        key: decode_key!(key_pem),
-        cacerts: cacerts,
-        verify: :verify_peer,
-        server_name_indication: :disable,
-        customize_hostname_check: [
-          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
-        ]
-      ]
+      # :ssl rejects `cert: nil` / `key: nil`, so a request made
+      # without a client identity (before enrollment) leaves them out.
+      Enum.reject(
+        [
+          cert: decode_cert!(cert_pem),
+          key: decode_key!(key_pem),
+          cacerts: cacerts,
+          verify: :verify_peer,
+          server_name_indication: :disable,
+          customize_hostname_check: [
+            match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+          ]
+        ],
+        fn {_option, value} -> is_nil(value) end
+      )
     end
   end
 
