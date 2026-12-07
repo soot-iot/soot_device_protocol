@@ -24,13 +24,38 @@ framework.
   with handler dispatch and persistence.
 * `SootDeviceProtocol.Commands.Dispatcher`: routes command messages to
   handlers, validates payload format, publishes correlation replies.
-* `SootDeviceProtocol.Telemetry.{Buffer, Encoder, Pipeline}`: pluggable
-  buffer + encoder behaviors, ETS Memory buffer, JSONLines encoder,
-  per-stream sequence persistence, retention prune, exponential backoff
-  with 409 → drop+refresh / 410 → drop semantics.
+* `SootDeviceProtocol.Telemetry.Pipeline`: uploads telemetry as Arrow
+  IPC batches. Mobius is the on-device store; a *batch* stream binds
+  schema fields to Mobius metrics and uploads one row per resolution
+  window from a persisted cursor, an *immediate* stream uploads each
+  reported row at once through a bounded in-memory
+  `Telemetry.Outbox`. Per-stream sequence persistence, capped
+  exponential backoff, 409 → contract refresh, 409 sequence regression
+  recovery, 410/423 and 429 handling.
+* `SootDeviceProtocol.Telemetry.Encoder.Arrow`: contract descriptor +
+  rows → Arrow IPC stream (pure-Elixir `arrow`), covering every field
+  type the backend allows; verified against ClickHouse `ArrowStream`.
+* `SootDeviceProtocol.Telemetry.{Descriptor, Windows, MobiusReader}`:
+  schema normalisation, window building and the Mobius read.
+* `Contract.Bundle.streams/1`; the supervisor feeds each new bundle's
+  stream fingerprints and descriptors to the pipeline, and the pipeline
+  asks for a refresh when it has no schema or gets a mismatch.
+* Contract refresh and telemetry uploads present the enrolled
+  operational identity from storage (`Enrollment.client_identity/3`).
 * `SootDeviceProtocol.Supervisor`: `:rest_for_one` wiring of all of the
   above so users compose a working device with a single supervisor
   child.
-* `SootDeviceProtocol.Test.{FakeHTTP, Ingest, PKI}` fixtures shipped in
+* `SootDeviceProtocol.Test.{FakeHTTP, Ingest, PKI, PlugHTTP}` fixtures shipped in
   `lib/` for downstream test suites — supersedes the now-dissolved
   `soot_device_test` library.
+
+### Removed (before release)
+
+* The embedded-database telemetry buffer and its dependency, the `Buffer`
+  behaviour, and the NDJSON encoder (the backend never accepted NDJSON).
+  `Pipeline.write/4` is replaced by `Pipeline.report/3` for immediate
+  streams; batch streams take their data from Mobius.
+
+### Requirements
+
+* Elixir `~> 1.18`; developed and tested on Elixir 1.20.5 / OTP 29.1.3.

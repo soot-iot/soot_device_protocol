@@ -1,3 +1,37 @@
+# soot_device_protocol
+
+Imperative device-side runtime for Soot (enrollment, contract refresh, MQTT,
+shadow, commands, telemetry upload). Runs on Nerves: keep it pure Elixir, no
+NIFs, no heavy dependencies.
+
+## Layout
+
+- `lib/soot_device_protocol/telemetry/` — `Pipeline` (batch and immediate
+  uploads), `Windows` (pure: Mobius samples to rows), `MobiusReader`,
+  `Encoder.Arrow`, `Descriptor`, `Outbox`.
+- `lib/soot_device_protocol/contract/` — bundle parsing/verification and the
+  refresher. `Bundle.streams/1` is what feeds stream schemas to the pipeline.
+- `lib/soot_device_protocol/test/` — fixtures shipped for downstream suites
+  (`PKI`, `FakeHTTP`, `Ingest`, `PlugHTTP`). They are part of the public API.
+- `lib/mix/tasks/` — the Igniter installer.
+
+## Rules of the road
+
+- Mobius is the only store for numeric data. The pipeline reads it through
+  `Mobius.Data`; do not add another buffer or database.
+- The wire format is fixed by the backend (`soot_telemetry` ingest plug):
+  Arrow IPC stream, headers `x-stream`, `x-schema-fingerprint`,
+  `x-sequence-start`, `x-sequence-end`. Columns follow the contract
+  descriptor; `server_set` fields are never sent.
+- mobius and arrow are tracked from GitHub `main`. Read their source under
+  `deps/` before relying on an API.
+- Everything CI runs must pass with no warnings: `mix deps.unlock
+  --check-unused`, `mix deps.audit`, `mix format --check-formatted`,
+  `mix compile --warnings-as-errors`, `mix credo --strict`, `mix sobelow`,
+  `mix test`, `mix dialyzer`.
+- `mix test --only clickhouse` needs a ClickHouse server; see
+  `test/integration/clickhouse_arrow_test.exs`.
+
 <!-- usage-rules-start -->
 <!-- igniter-start -->
 ## igniter usage
