@@ -33,31 +33,34 @@ defmodule SootDeviceProtocol.HTTPClient.HTTPCTest do
     {:ok, {_addr, port}} = :ssl.sockname(listen)
     test = self()
 
-    spawn_link(fn ->
-      with {:ok, transport} <- :ssl.transport_accept(listen, 5_000),
-           {:ok, socket} <- :ssl.handshake(transport, 5_000) do
-        {:ok, request} = :ssl.recv(socket, 0, 5_000)
-
-        peer =
-          case :ssl.peercert(socket) do
-            {:ok, der} ->
-              X509.Certificate.from_der!(der)
-              |> X509.Certificate.subject()
-              |> X509.RDNSequence.to_string()
-
-            {:error, _} ->
-              nil
-          end
-
-        send(test, {:served, request, peer})
-        :ssl.send(socket, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
-        :ssl.close(socket)
-      else
-        error -> send(test, {:handshake_failed, error})
-      end
-    end)
+    spawn_link(fn -> accept_one(listen, test) end)
 
     "https://localhost:#{port}"
+  end
+
+  defp accept_one(listen, test) do
+    with {:ok, transport} <- :ssl.transport_accept(listen, 5_000),
+         {:ok, socket} <- :ssl.handshake(transport, 5_000) do
+      {:ok, request} = :ssl.recv(socket, 0, 5_000)
+      send(test, {:served, request, peer_subject(socket)})
+      :ssl.send(socket, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+      :ssl.close(socket)
+    else
+      error -> send(test, {:handshake_failed, error})
+    end
+  end
+
+  defp peer_subject(socket) do
+    case :ssl.peercert(socket) do
+      {:ok, der} ->
+        der
+        |> X509.Certificate.from_der!()
+        |> X509.Certificate.subject()
+        |> X509.RDNSequence.to_string()
+
+      {:error, _} ->
+        nil
+    end
   end
 
   test "a request without a client identity still verifies the server", ctx do
