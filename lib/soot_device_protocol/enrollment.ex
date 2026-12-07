@@ -17,11 +17,17 @@ defmodule SootDeviceProtocol.Enrollment do
        `operational_chain_pem`, `operational_key_pem`, and
        `device_id` to storage.
 
-  The supervisor is `:rest_for_one`, so a failing enrollment that
-  raises will block the dependent components (MQTT, contract refresh,
-  etc.) from starting until enrollment succeeds. Operators that want
-  retry-with-backoff semantics wrap this process in their own
-  supervisor.
+  A failed attempt (backend unreachable, token refused, bootstrap
+  credentials missing) is logged and retried with capped exponential
+  backoff with full jitter (`:initial_backoff_ms`, `:max_backoff_ms`);
+  the process stays up, and so do the components started after it.
+  They read the operational identity from storage when they need it,
+  so they start working once enrollment has succeeded. `auto_enroll:
+  false` leaves the first attempt to `ensure_enrolled/1`.
+
+  The enrollment request is made over TLS with the bootstrap
+  certificate; the server is verified against `:trust_pems` and by host
+  name (`SootDeviceProtocol.TLS`).
   """
 
   use GenServer
