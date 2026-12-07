@@ -1,1 +1,1 @@
-ExUnit.start(capture_log: true, exclude: [:clickhouse, :mqtt_broker])
+ExUnit.start(capture_log: true, exclude: [:clickhouse, :mqtt_broker, :emqx])

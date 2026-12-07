@@ -11,12 +11,15 @@ this layer and starts the same processes.
 
 | Component | Module |
 | --- | --- |
-| Identity: bootstrap cert + token → operational mTLS identity | `SootDeviceProtocol.Enrollment` |
-| Contract bundle fetch, signature check, change notification | `SootDeviceProtocol.Contract.Refresh` |
+| Identity: bootstrap cert + token → operational certificate, device id, tenant id | `SootDeviceProtocol.Enrollment`, `SootDeviceProtocol.Identity` |
+| Contract bundle fetch, signature check, change notification | `SootDeviceProtocol.Contract.Refresh`, `SootDeviceProtocol.Contract.Bundle` |
+| Trust anchors: the firmware's, plus those a verified bundle introduces | `SootDeviceProtocol.Trust` |
 | MQTT 5 client with reconnect (emqtt, optional dep, or the in-memory test transport) | `SootDeviceProtocol.MQTT.Client` |
 | TLS options: chain and host name verification, in-memory client identity | `SootDeviceProtocol.TLS` |
-| Shadow desired/reported reconciliation | `SootDeviceProtocol.Shadow.Sync` |
-| Command dispatch with correlation replies | `SootDeviceProtocol.Commands.Dispatcher` |
+| Shadow desired/delta/reported/get, on the bundle's topics | `SootDeviceProtocol.Shadow.Sync` |
+| Commands from the backend, answered on the MQTT 5 response topic | `SootDeviceProtocol.Commands.Dispatcher` |
+| Calls to backend-served actions | `SootDeviceProtocol.Actions` |
+| Payload formats: json, cbor, arrow_ipc, opaque, empty | `SootDeviceProtocol.Payload` |
 | Telemetry upload as Arrow IPC | `SootDeviceProtocol.Telemetry.Pipeline` |
 | Key/value persistence (file system or ETS) | `SootDeviceProtocol.Storage` |
 
@@ -30,6 +33,8 @@ Not on Hex yet:
 
 It brings in [Mobius](https://github.com/mobius-home/mobius) and
 [arrow](https://github.com/lawik/arrow) (both pure Elixir, from GitHub).
+`cbor` is optional: add `{:cbor, "~> 1.0"}` when the backend declares a
+command, action or shadow with `payload_format: :cbor`.
 `emqtt` is optional and only needed for the real MQTT transport. Building it
 compiles the `quicer` NIF from source (needs `cmake` and a C toolchain); with
 emqtt 1.16 / quicer 0.2.15 that works with GCC 13 and fails with GCC 15,
@@ -70,19 +75,18 @@ children = [
      enrollment_token: System.fetch_env!("SOOT_ENROLL_TOKEN"),
      bootstrap_cert: File.read!("/data/pki/bootstrap.pem"),
      bootstrap_key: File.read!("/data/pki/bootstrap.key"),
-     trust_pems: trust,
-     subject: "/CN=ACME-EU-WIDGET-0001-000001"
+     trust_pems: trust
    ],
-   mqtt: [transport_opts: [host: "mqtt.example.com", port: 8883, trust_pems: trust]],
+   # the broker's address comes from the contract bundle
+   mqtt: [transport_opts: [trust_pems: trust]],
    contract_refresh: [
      url: "https://soot.example.com/.well-known/soot/contract",
      trust_pems: trust
    ],
-   shadow: [
-     base_topic: "tenants/acme/devices/ACME-EU-WIDGET-0001-000001/shadow",
-     mqtt_client: SootDeviceProtocol.MQTT.Client,
-     handlers: %{led: fn value, _meta -> MyApp.Led.set(value) end}
-   ],
+   # handlers by name; topics, formats and QoS come from the contract bundle
+   shadow: [handlers: %{led: fn value, _meta -> MyApp.Led.set(value) end}],
+   commands: [handlers: %{"reboot" => fn _payload, _meta -> MyApp.reboot() end}],
+   actions: [],
    telemetry: [
      base_url: "https://soot.example.com",
      trust_pems: trust,
@@ -99,6 +103,9 @@ Supervisor.start_link(children, strategy: :rest_for_one)
 
 # an immediate stream is reported row by row
 SootDeviceProtocol.Telemetry.Pipeline.report("door", %{open: true})
+
+# an action the backend serves over MQTT
+{:ok, config} = SootDeviceProtocol.Actions.call("claim_config", %{slot: 1})
 ```
 
 Contract refresh, the telemetry pipeline and the MQTT client present the
@@ -106,27 +113,95 @@ operational identity that enrollment stored; no certificate needs to be passed
 to them, and the private key is handed to `:ssl` in memory, never written to a
 file.
 
-## TLS
+## Identity
+
+Enrollment sends a CSR (only its public key matters; the backend ignores the
+subject) and gets back the operational certificate and who the device is:
+`device_id` and `tenant_id`, the backend's UUIDs, stored in lower case
+(`SootDeviceProtocol.Enrollment.read_identity/1`). The certificate says the
+same: subject `/O=<tenant_id>/CN=<device_id>` and the URI subject alternative
+name `urn:soot:tenant:<tenant_id>:device:<device_id>`.
+
+A device enrolled by an earlier version has no tenant id in storage. It is read
+from the certificate (the URI, else a UUID-shaped `/O=/CN=` subject) and written
+back when `Enrollment` starts. If the certificate does not name the tenant the
+device stays enrolled for HTTP but cannot use MQTT until it is enrolled again.
+
+## TLS and trust
 
 Every outbound connection (HTTP and MQTT) verifies the server's chain against
-`:trust_pems` and its certificate against the host being connected to
-(`SootDeviceProtocol.TLS`). There is no switch to relax this. A server reached
-by IP address needs an `iPAddress` subject alternative name; an `https` request
-without trust certificates is refused before it is made.
+the trusted CA certificates and its certificate against the host being
+connected to (`SootDeviceProtocol.TLS`). There is no switch to relax this. A
+server reached by IP address needs an `iPAddress` subject alternative name; an
+`https` request without trust certificates is refused before it is made.
+
+Trusted are (`SootDeviceProtocol.Trust`):
+
+* the `:trust_pems` each component is started with, the anchors burned into
+  the firmware. They stay trusted whatever a bundle says.
+* the CA certificates in `pki/trust_chain.pem` of the last contract bundle the
+  device verified. A bundle is verified against what was trusted before it
+  arrived, so one signed by an unknown CA is rejected and teaches nothing,
+  while a trusted CA can introduce its successor: publish a bundle signed by
+  the old CA that lists both, then sign with the new one. A device that was
+  offline for the whole overlap cannot follow.
+
+Certificate revocation is not checked. `pki/crl_url.txt` is readable through
+`Contract.Bundle.crl_urls/1`, but no CRL is fetched: a check that soft-fails
+when the CRL cannot be had adds little, one that hard-fails takes the device
+offline with the CRL server, and a device's bootstrap anchor could not be
+revoked this way anyway. A compromised issuing CA is rotated out of the
+bundle's trust chain; a compromised bootstrap anchor needs new firmware.
 
 ## MQTT
 
-`SootDeviceProtocol.MQTT.Client` connects with the enrolled certificate, and
-keeps the connection up: a failed or lost connection is retried with capped,
-jittered exponential backoff, every subscription is made again on reconnect,
-and `Shadow.Sync` publishes its reported state again. The client starts even
-when the broker is unreachable or the device is not enrolled yet. `publish/4`
-returns `{:error, :not_connected}` while offline; nothing is queued. When the
-certificate in storage is replaced (a renewal), the client notices within
-`:stale_check_ms` (default 60 s) and reconnects with the new one.
+`SootDeviceProtocol.MQTT.Client` connects as the enrolled device: MQTT 5, the
+operational certificate, client id = device id, username = tenant id. Those are
+not options; the broker checks the pair against the certificate, and the
+backend's ACLs are written in terms of them. The broker's host, port and
+whether to use TLS come from `broker.json` of the contract bundle; `:host`,
+`:port` and `:tls` in `:transport_opts` override it key by key (and are the
+only source when the bundle has no `broker.json`).
 
-The contract bundle does not carry the broker's address, so the host and port
-are configuration.
+The client keeps the connection up: a failed or lost connection is retried
+with capped, jittered exponential backoff, and every subscription is made again
+on reconnect. It starts even when the device is not enrolled or no bundle has
+named a broker yet, and connects when both are there. `publish/4` returns
+`{:error, :not_connected}` while offline; nothing is queued. When the
+certificate in storage is replaced (a renewal) or a new bundle names another
+broker, the client reconnects.
+
+A subscription or a QoS 1/2 publish the broker's ACL denies comes back as
+`{:error, {:subscribe_refused, code}}` / `{:error, {:publish_refused, code}}`.
+
+### Topics come from the contract bundle
+
+There are no default topics. Shadow, commands and actions take theirs from
+`shadow.json`, `commands.json` and `actions.json`, fill the `:tenant_id` and
+`:device_id` placeholders with the enrolled identity, and use the declared QoS,
+retain flags and payload formats. Without a bundle entry nothing is subscribed
+or published. Each component reads the cached bundle at start and is handed
+every new one by the supervisor; it then unsubscribes what is gone and
+subscribes what is new.
+
+* **Commands** (`Commands.Dispatcher`): handlers are registered by command
+  name. A handler without a command in the bundle, and a bundle command without
+  a handler, are logged as warnings. The payload is decoded in the declared
+  `payload_format`; for a `reply: true` command the handler's result is
+  published to the request's MQTT 5 response topic with its correlation data,
+  in `reply_format`, including errors (see the module documentation for the
+  reply conventions).
+* **Shadow** (`Shadow.Sync`): subscribes to `desired` and `delta`, publishes
+  `reported`, and publishes `get` on every (re)connect to be sent the desired
+  state. Keys outside the declared `desired_attributes` are ignored, keys
+  outside `reported_attributes` are refused by `report/3`.
+* **Actions** (`Actions.call/4`): publishes the request and, for a
+  `reply: true` action, waits for the answer on `<topic>/reply/<id>` up to the
+  declared timeout.
+
+A command, action or shadow in a format this build cannot handle (`cbor`
+without the `:cbor` dependency) is not set up, and an error says so when the
+bundle is applied.
 
 ## Telemetry
 
@@ -215,17 +290,38 @@ handling and the stream configuration, and
 ## Testing a device
 
 `SootDeviceProtocol.Test.*` ships in `lib/` for downstream suites:
-`PKI` (ephemeral CA, signed contract bundles), `FakeHTTP` (stubbed
-responses), `Ingest` (a plug that behaves like the backend's ingest endpoint
-and decodes what it received), `Backend` (a plug that enrolls, serves a signed
-contract bundle and ingests: enough backend to boot a device against) and
-`PlugHTTP` (an HTTP client that calls a plug in-process).
+`PKI` (ephemeral CA, device certificates, signed contract bundles), `FakeHTTP`
+(stubbed responses), `Ingest` (a plug that behaves like the backend's ingest
+endpoint and decodes what it received), `Backend` (a plug that enrolls, serves
+a signed contract bundle and ingests: enough backend to boot a device against)
+and `PlugHTTP` (an HTTP client that calls a plug in-process).
+
+They speak the real contract: `PKI.build_bundle/2` writes `topics.json`,
+`commands.json`, `actions.json`, `shadow.json`, `broker.json` and the `pki/`
+assets in the shapes `soot_contracts` publishes, and `Backend`'s `/enroll`
+answers like `SootCore.Plug.Enroll` (a new device UUID, the tenant UUID, the
+serial, a certificate with the `/O=<tenant>/CN=<device>` subject and identity
+URI). `PKI.enroll/4` puts such an identity into storage without running
+enrollment.
 
 `mix test` includes `test/integration/backend_ingest_test.exs`, which runs the
 pipeline against the backend's real ingest endpoint, `SootTelemetry.Plug.Ingest`
 (soot_telemetry `main`, a test-only dependency): body validation against the
-schema, server-set columns, and the retry and replay rules. It excludes two
+schema, server-set columns, and the retry and replay rules. It excludes three
 tagged integration suites:
+
+* `mix test --only emqx` boots a whole device against EMQX with the rules and
+  the certificate check `ash_mqtt` (a test-only dependency) generates: the
+  ACL file for a resource with commands, actions and a shadow, deny by
+  default, and the HTTP authenticator that binds client id and username to the
+  client certificate. The test plays the backend with `AshMqtt.Runtime` as a
+  backend user: the device answers a command, syncs its shadow, calls an
+  action, and is refused when it subscribes or publishes on another device's
+  topics or connects under another identity. Enrollment and the contract
+  endpoint are `Test.Backend`; the endpoint the authenticator calls is a
+  stand-in with the contract of `SootCore.Plug.BrokerAuth`. It needs Docker
+  and starts and removes its own container
+  (`test/integration/emqx_acl_test.exs`). CI runs it.
 
 * `mix test --only mqtt_broker` runs the MQTT client, shadow and commands
   against Mosquitto with client certificates required. It needs Docker and
@@ -249,11 +345,12 @@ mix igniter.install soot_device_protocol
 
 generates a `<App>.SootDeviceConfig` helper that reads runtime config from
 the application environment and seeds `config/config.exs` with env-overridable
-placeholders for the URLs, serial, credentials, trust chain, broker and storage
+placeholders for the URLs, credentials, trust chain, broker and storage
 paths, and adds Mobius and `SootDeviceProtocol.Supervisor` to the supervision
 tree. Enrollment and contract refresh run as generated; MQTT starts when
-`mqtt_host` is set, telemetry when `telemetry_streams` is configured.
-Shadow and commands handlers are yours to add to `protocol_opts/1` (there is a
-commented example). For the declarative DSL use
+`mqtt` is true (the broker comes from the contract bundle; `mqtt_host` /
+`mqtt_port` override it), telemetry when `telemetry_streams` is configured.
+Shadow, command and action handlers are yours to add to `protocol_opts/1`
+(there is a commented example). For the declarative DSL use
 `mix igniter.install soot_device` instead; the two installers are
 alternatives.

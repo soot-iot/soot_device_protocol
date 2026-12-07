@@ -14,9 +14,19 @@ NIFs, no heavy dependencies.
   built, for HTTP and MQTT. Chain and host name are always verified.
 - `lib/soot_device_protocol/mqtt/` — `Client` (owns reconnect, subscriptions
   and connection watchers) and the transports. The emqtt transport reads the
-  enrolled certificate from storage on every connect.
+  enrolled identity and the bundle's `broker.json` from storage on every
+  connect.
 - `lib/soot_device_protocol/contract/` — bundle parsing/verification and the
-  refresher. `Bundle.streams/1` is what feeds stream schemas to the pipeline.
+  refresher. `Bundle.streams/1` is what feeds stream schemas to the pipeline;
+  `commands/1`, `actions/1`, `shadows/1`, `broker/1` feed the MQTT components.
+- `identity.ex`, `trust.ex`, `payload.ex` — who the device is (device id,
+  tenant id), which CAs it trusts (bootstrap + learned from verified bundles),
+  and the payload codecs of the bundle's formats.
+- `commands/dispatcher.ex`, `shadow/sync.ex`, `actions.ex` — the three MQTT
+  components. Same pattern in each: `sync/1` computes what the cached bundle
+  and the enrolled identity call for, diffs it against the current
+  subscriptions, and runs at start, on `apply_contract/2`, on `refresh/1`
+  (enrollment finished) and on every MQTT connect.
 - `lib/soot_device_protocol/test/` — fixtures shipped for downstream suites
   (`PKI`, `FakeHTTP`, `Ingest`, `Backend`, `PlugHTTP`). They are part of the
   public API; `soot_device`'s installer generates tests that use them.
@@ -36,6 +46,20 @@ NIFs, no heavy dependencies.
   (soot_telemetry is a test-only dependency): if it fails after a
   `mix deps.update soot_telemetry`, the backend changed and the pipeline has
   to follow.
+- The MQTT contract is the backend's, not ours: topics, QoS, retain, formats
+  come from the contract bundle (`soot_contracts` README, "Bundle layout"),
+  client id = device id and username = tenant id (`ash_mqtt`'s ACLs and
+  `SootCore.Plug.BrokerAuth` depend on it). Do not add default topics or an
+  option to set the client id. `soot_contracts` has a seam test against this
+  repo's `main` (`test/soot_contracts/device_seam_test.exs`); before pushing a
+  change to bundle parsing, the test PKI or the refresher, run it from a
+  scratch copy of soot_contracts with the dependency pointed at this tree.
+- `Test.PKI.build_bundle/2` and `Test.Backend` must keep producing the real
+  asset shapes and enroll response; `test/soot_device_protocol/test/pki_bundle_test.exs`
+  pins them.
+- Trust: a bundle is verified against `Trust.pems/2` as it was before the
+  bundle arrived, and only then may its trust chain replace the learned
+  anchors. The bootstrap `:trust_pems` are never dropped.
 - Never weaken TLS verification to make a test pass. `Test.PKI.issue/3` takes
   `san:` for host names and IP addresses.
 - Storage writes cost flash. Do not add a write per row or per tick; see
@@ -48,6 +72,10 @@ NIFs, no heavy dependencies.
   `mix test`, `mix dialyzer`.
 - `mix test --only mqtt_broker` starts its own Mosquitto container with client
   certificates required (needs Docker; CI runs it).
+  `mix test --only emqx` starts its own EMQX container and loads it with the
+  ACL rules and the certificate authenticator `ash_mqtt` generates (a
+  test-only dependency, tracking its `main`); if it fails after a
+  `mix deps.update ash_mqtt`, the backend's side changed.
   `mix test --only clickhouse` needs a ClickHouse server; see
   `test/integration/clickhouse_arrow_test.exs`.
 - A shell pipeline hides a failing check's exit status: run each check on its
