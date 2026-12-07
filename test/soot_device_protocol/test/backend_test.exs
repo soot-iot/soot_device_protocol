@@ -27,7 +27,7 @@ defmodule SootDeviceProtocol.Test.BackendTest do
     {:ok, backend} = Backend.start(ca: ca, streams: [@door], token: "letmein")
     {:ok, storage} = Storage.Memory.open()
     bootstrap = PKI.issue(ca, "/CN=bootstrap")
-    http = [http_client: PlugHTTP, http_opts: [plug: {Backend, backend}]]
+    http = [http_client: PlugHTTP, http_opts: [plug: {Backend, backend: backend}]]
 
     opts = [
       name: nil,

@@ -8,7 +8,7 @@ defmodule SootDeviceProtocol.Test.Backend do
       ca = PKI.build_ca()
       {:ok, backend} = Backend.start(ca: ca, streams: [%{name: "door", schema: %{...}}])
 
-      http = [http_client: PlugHTTP, http_opts: [plug: {Backend, backend}]]
+      http = [http_client: PlugHTTP, http_opts: [plug: {Backend, backend: backend}]]
 
   ## Routes
 
@@ -77,10 +77,15 @@ defmodule SootDeviceProtocol.Test.Backend do
   # ─── Plug ───────────────────────────────────────────────────────────
 
   @impl true
-  def init(backend) when is_pid(backend), do: backend
+  def init(opts) do
+    _ = Keyword.fetch!(opts, :backend)
+    opts
+  end
 
   @impl true
-  def call(%Plug.Conn{method: "POST", request_path: "/enroll"} = conn, backend) do
+  def call(conn, opts), do: route(conn, Keyword.fetch!(opts, :backend))
+
+  defp route(%Plug.Conn{method: "POST", request_path: "/enroll"} = conn, backend) do
     {:ok, body, conn} = read_body(conn)
     state = Agent.get(backend, & &1)
 
@@ -105,29 +110,35 @@ defmodule SootDeviceProtocol.Test.Backend do
     end
   end
 
-  def call(%Plug.Conn{method: "GET", request_path: @contract_path} = conn, backend) do
-    send_resp(conn, 200, Agent.get(backend, & &1.bundle.manifest_json))
+  defp route(%Plug.Conn{method: "GET", request_path: @contract_path} = conn, backend) do
+    manifest = Agent.get(backend, & &1.bundle.manifest_json)
+
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(200, manifest)
   end
 
-  def call(
-        %Plug.Conn{method: "GET", request_path: @contract_path <> "/" <> rest} = conn,
-        backend
-      ) do
+  defp route(
+         %Plug.Conn{method: "GET", request_path: @contract_path <> "/" <> rest} = conn,
+         backend
+       ) do
     assets = Agent.get(backend, & &1.bundle.assets)
 
     with [_fingerprint, path] <- String.split(rest, "/", parts: 2),
          {:ok, body} <- Map.fetch(assets, path) do
-      send_resp(conn, 200, body)
+      conn
+      |> put_resp_content_type("application/octet-stream")
+      |> send_resp(200, body)
     else
       _ -> send_resp(conn, 404, "")
     end
   end
 
-  def call(%Plug.Conn{method: "POST", request_path: "/ingest/" <> _} = conn, backend) do
+  defp route(%Plug.Conn{method: "POST", request_path: "/ingest/" <> _} = conn, backend) do
     Ingest.call(conn, Ingest.init(agent: ingest(backend)))
   end
 
-  def call(conn, _backend), do: send_resp(conn, 404, "")
+  defp route(conn, _backend), do: send_resp(conn, 404, "")
 
   defp json(conn, status, body) do
     conn
