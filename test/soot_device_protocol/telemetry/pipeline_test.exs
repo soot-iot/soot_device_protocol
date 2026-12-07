@@ -1041,6 +1041,21 @@ defmodule SootDeviceProtocol.Telemetry.PipelineTest do
                Pipeline.stats(pipe)
     end
 
+    test "with pre_sync: :keep (Mobius re-stamps), no window is dropped", ctx do
+      set_time(ctx, 5_000)
+      pipe = start_pipeline(ctx, time_synchronized?: ctx.sync, pre_sync: :keep)
+      assert %{"environment" => :clock_unsynced} = Pipeline.flush(pipe)
+
+      # Mobius releases its parked snapshots with corrected times.
+      Agent.update(ctx.synced, fn _ -> true end)
+      snapshot(ctx, 900_000, 20.0, 40.0, 1)
+      snapshot(ctx, 900_060, 22.0, 42.0, 5)
+      set_time(ctx, 900_060)
+
+      assert %{"environment" => {:ok, 2, 2}} = Pipeline.flush(pipe)
+      assert :error = Storage.get(ctx.storage, :telemetry_unsynced)
+    end
+
     test "windows of a boot that never got the time are still dropped after the next boot",
          ctx do
       set_time(ctx, 5_000)

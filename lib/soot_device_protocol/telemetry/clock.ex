@@ -19,7 +19,13 @@ defmodule SootDeviceProtocol.Telemetry.Clock do
   Pass the pipeline a `:time_synchronized?` function to use another
   source (a GNSS fix, an RTC status bit, `fn -> true end` for a host
   with a trusted clock).
+
+  This module is also a `Mobius.Clock`: `{Mobius, clock:
+  SootDeviceProtocol.Telemetry.Clock, ...}` makes Mobius hold back and
+  re-stamp the snapshots it takes before the clock is set.
   """
+
+  @behaviour Mobius.Clock
 
   @floor System.os_time(:second) - 86_400
 
@@ -28,6 +34,7 @@ defmodule SootDeviceProtocol.Telemetry.Clock do
   def floor, do: @floor
 
   @doc "See the module documentation."
+  @impl true
   @spec synchronized?() :: boolean()
   def synchronized? do
     case nerves_time(NervesTime) do

@@ -61,7 +61,8 @@ children = [
   {Mobius,
    metrics: SootDeviceProtocol.Telemetry.Pipeline.mobius_metrics(streams),
    persistence_dir: "/data",
-   autosave_interval: 900},
+   autosave_interval: 900,
+   clock: SootDeviceProtocol.Telemetry.Clock},
   {SootDeviceProtocol.Supervisor,
    storage: storage,
    enrollment: [
@@ -85,6 +86,8 @@ children = [
    telemetry: [
      base_url: "https://soot.example.com",
      trust_pems: trust,
+     # Mobius has a clock, so it re-stamps what it recorded before time sync
+     pre_sync: :keep,
      streams: streams
    ]}
 ]
@@ -169,10 +172,12 @@ Nothing is uploaded while the clock is not synchronised
 (`SootDeviceProtocol.Telemetry.Clock`; NervesTime is used when it is running,
 without being a dependency). Afterwards, immediate rows reported in the
 meantime go up with their real time, reconstructed from the monotonic clock.
-Batch windows recorded before the sync are dropped: Mobius stamped them with
-the wrong time and they cannot be re-dated. That is the stretch between boot
-and first time sync; data that must not be lost there belongs on an immediate
-stream.
+Batch windows recorded before the sync are, by default, dropped: a Mobius
+instance without a clock stamped them with the wrong time and they cannot be
+re-dated. Start Mobius with `clock: SootDeviceProtocol.Telemetry.Clock` and
+the pipeline with `pre_sync: :keep` and they are kept instead: Mobius then
+holds back its pre-sync snapshots (the last 100) and re-stamps them once the
+time is known.
 
 ### Flash wear
 

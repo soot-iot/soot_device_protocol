@@ -85,16 +85,23 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     * Immediate rows reported in the meantime are uploaded with their
       real time: each remembers the monotonic time of its report, and
       the distance from that to now is taken off the now correct clock.
-    * Batch windows recorded before the clock was set are **dropped**
-      (a `[:soot_device, :pipeline, :drop]` event with reason
-      `:clock_unsynced`). Mobius stamped those snapshots with the wrong
-      time and they cannot be re-dated; uploading them would put
-      readings at times they were not taken. The stretch of wrong-clock
-      readings is remembered in storage, so the windows of a boot that
-      never got the time are also dropped after the next boot. What is
-      lost is the time between boot and first sync, typically seconds;
-      a device that needs that data should report it on an immediate
-      stream.
+    * Batch windows recorded before the clock was set are, by default
+      (`pre_sync: :drop`), **dropped** (a
+      `[:soot_device, :pipeline, :drop]` event with reason
+      `:clock_unsynced`). A Mobius instance started without a `:clock`
+      stamps those snapshots with the wrong time and they cannot be
+      re-dated afterwards; uploading them would put readings at times
+      they were not taken. The stretch of wrong-clock readings is
+      remembered in storage, so the windows of a boot that never got the
+      time are also dropped after the next boot.
+    * Mobius can do better: started with a `:clock` (any module with
+      `synchronized?/0`, such as
+      `SootDeviceProtocol.Telemetry.Clock` or `NervesTime`) it holds
+      back the snapshots it takes before the clock is set, up to its
+      last 100, and re-stamps them with the real time once it is. Start
+      Mobius that way and give the pipeline `pre_sync: :keep`, and
+      those windows are uploaded like any other. `soot_device` does
+      both by default.
 
   ## Contract
 
@@ -192,6 +199,9 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     * `:time_synchronized?` — zero-arity function saying whether the
       wall clock is right (default
       `SootDeviceProtocol.Telemetry.Clock.synchronized?/0`).
+    * `:pre_sync` — `:drop` (default) or `:keep`: what happens to batch
+      windows recorded before the clock was set. `:keep` is only right
+      when Mobius was started with a `:clock`.
     * `:reader`, `:clock` — test seams: a `(binding, cursor, upto)`
       function replacing the Mobius read, and a zero-arity function
       returning the time in microseconds since the epoch.
@@ -269,6 +279,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       :time_synchronized?,
       :sequence_block,
       :unsynced,
+      pre_sync: :drop,
       synced?: true,
       auto_flush?: true,
       streams: %{}
@@ -410,8 +421,12 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       settle_s: Keyword.get(opts, :settle_s, @default_settle_s),
       auto_flush?: Keyword.get(opts, :auto_flush?, true),
       time_synchronized?: Keyword.get(opts, :time_synchronized?, &Clock.synchronized?/0),
-      sequence_block: max(1, Keyword.get(opts, :sequence_block, @default_sequence_block))
+      sequence_block: max(1, Keyword.get(opts, :sequence_block, @default_sequence_block)),
+      pre_sync: Keyword.get(opts, :pre_sync, :drop)
     }
+
+    state.pre_sync in [:drop, :keep] ||
+      raise ArgumentError, ":pre_sync must be :drop or :keep, got #{inspect(state.pre_sync)}"
 
     state = %{state | unsynced: load_unsynced(state.storage)}
 
@@ -1271,6 +1286,10 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   # (`resolved?`). Batch windows inside it are never uploaded. It is
   # kept in storage so the windows of a boot that never got the time are
   # still recognised after the next one.
+
+  # Mobius re-stamps pre-sync snapshots itself; there is nothing to track.
+  defp observe_clock(%State{pre_sync: :keep} = state),
+    do: %{state | synced?: state.time_synchronized?.() == true}
 
   defp observe_clock(%State{} = state) do
     now = div(state.clock.(), 1_000_000)

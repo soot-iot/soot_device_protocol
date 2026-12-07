@@ -170,7 +170,9 @@ if Code.ensure_loaded?(Igniter) do
           [
             metrics: SootDeviceProtocol.Telemetry.Pipeline.mobius_metrics(streams()),
             persistence_dir: fetch!(:persistence_dir),
-            autosave_interval: 900
+            autosave_interval: 900,
+            # holds back and re-stamps snapshots taken before time sync
+            clock: SootDeviceProtocol.Telemetry.Clock
           ]
         end
 
@@ -187,7 +189,13 @@ if Code.ensure_loaded?(Igniter) do
         defp telemetry_opts(trust) do
           case streams() do
             [] -> nil
-            streams -> [base_url: fetch!(:ingest_url), trust_pems: trust, streams: streams]
+            streams ->
+              [
+                base_url: fetch!(:ingest_url),
+                trust_pems: trust,
+                pre_sync: :keep,
+                streams: streams
+              ]
           end
         end
 
