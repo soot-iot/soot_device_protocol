@@ -12,9 +12,10 @@ defmodule SootDeviceProtocol.HTTPClient.HTTPCTest do
 
   # Accepts one TLS connection, answers one request with 200 and reports
   # the request and the peer certificate (if any) to the test process.
-  defp serve(ctx, extra_ssl_opts) do
-    [{:Certificate, cert, _}] = :public_key.pem_decode(ctx.server.cert_pem)
-    [{key_type, key, _}] = :public_key.pem_decode(ctx.server.key_pem)
+  defp serve(ctx, extra_ssl_opts, host \\ "localhost") do
+    {identity, extra_ssl_opts} = Keyword.pop(extra_ssl_opts, :identity, ctx.server)
+    [{:Certificate, cert, _}] = :public_key.pem_decode(identity.cert_pem)
+    [{key_type, key, _}] = :public_key.pem_decode(identity.key_pem)
     [{:Certificate, ca_cert, _}] = :public_key.pem_decode(ctx.ca.cert_pem)
 
     {:ok, listen} =
@@ -35,7 +36,7 @@ defmodule SootDeviceProtocol.HTTPClient.HTTPCTest do
 
     spawn_link(fn -> accept_one(listen, test) end)
 
-    "https://localhost:#{port}"
+    "https://#{host}:#{port}"
   end
 
   defp accept_one(listen, test) do
@@ -97,5 +98,42 @@ defmodule SootDeviceProtocol.HTTPClient.HTTPCTest do
     other_ca = PKI.build_ca("/CN=Someone Else")
 
     assert {:error, _reason} = HTTPC.request(:get, url, [], "", trust_pems: [other_ca.cert_pem])
+  end
+
+  describe "hostname verification" do
+    test "a certificate issued for another host is refused", ctx do
+      wrong = PKI.issue(ctx.ca, "/CN=other.example.com")
+      url = serve(ctx, identity: wrong)
+
+      assert {:error, reason} = HTTPC.request(:get, url, [], "", trust_pems: [ctx.ca.cert_pem])
+      assert inspect(reason) =~ "hostname_check_failed"
+      assert_receive {:handshake_failed, _}
+    end
+
+    test "a wildcard certificate matches one label", ctx do
+      wildcard = PKI.issue(ctx.ca, "/CN=wild", san: ["*.localhost", "localhost"])
+      url = serve(ctx, identity: wildcard)
+
+      assert {:ok, {200, _, "ok"}} =
+               HTTPC.request(:get, url, [], "", trust_pems: [ctx.ca.cert_pem])
+    end
+
+    test "connecting by IP needs an iPAddress SAN", ctx do
+      url = serve(ctx, [], "127.0.0.1")
+      assert {:error, reason} = HTTPC.request(:get, url, [], "", trust_pems: [ctx.ca.cert_pem])
+      assert inspect(reason) =~ "hostname_check_failed"
+
+      with_ip = PKI.issue(ctx.ca, "/CN=localhost", san: ["localhost", {127, 0, 0, 1}])
+      url = serve(ctx, [identity: with_ip], "127.0.0.1")
+
+      assert {:ok, {200, _, "ok"}} =
+               HTTPC.request(:get, url, [], "", trust_pems: [ctx.ca.cert_pem])
+    end
+
+    test "an https request without trust certificates is not attempted", ctx do
+      url = serve(ctx, [])
+      assert {:error, {:tls_options, message}} = HTTPC.request(:get, url, [], "", [])
+      assert message =~ "trust"
+    end
   end
 end

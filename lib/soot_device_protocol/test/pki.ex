@@ -27,19 +27,49 @@ defmodule SootDeviceProtocol.Test.PKI do
     }
   end
 
-  @spec issue(map(), String.t()) :: %{cert_pem: String.t(), key_pem: String.t()}
-  def issue(ca, subject) do
-    private = X509.PrivateKey.new_ec(:secp256r1)
-    csr = X509.CSR.new(private, subject)
-    public = X509.CSR.public_key(csr)
+  @doc """
+  Issue a leaf certificate signed by `ca`.
 
-    cert = X509.Certificate.new(public, subject, ca.cert, ca.private, template: :server)
+  Options:
+
+    * `:san` — subject alternative names: DNS names as strings, IP
+      addresses as `:inet` tuples (`{127, 0, 0, 1}`). Without it a
+      `CN=<name>` subject gets `<name>` as its only DNS name, which is
+      what a TLS client checks the host against.
+    * `:template` — an `X509.Certificate.Template` name (default
+      `:server`, which is also usable as a client certificate).
+  """
+  @spec issue(map(), String.t(), keyword()) :: %{cert_pem: String.t(), key_pem: String.t()}
+  def issue(ca, subject, opts \\ []) do
+    private = X509.PrivateKey.new_ec(:secp256r1)
+    public = X509.PublicKey.derive(private)
+
+    san =
+      case Keyword.get(opts, :san) do
+        nil -> subject |> String.split("CN=") |> List.last() |> List.wrap()
+        names -> names
+      end
+
+    cert =
+      X509.Certificate.new(public, subject, ca.cert, ca.private,
+        template: Keyword.get(opts, :template, :server),
+        extensions: [
+          subject_alt_name:
+            X509.Certificate.Extension.subject_alt_name(Enum.map(san, &san_entry/1))
+        ]
+      )
 
     %{
       cert_pem: X509.Certificate.to_pem(cert),
       key_pem: X509.PrivateKey.to_pem(private)
     }
   end
+
+  defp san_entry(ip) when is_tuple(ip), do: {:iPAddress, ip |> Tuple.to_list() |> ip_bytes()}
+  defp san_entry(name) when is_binary(name), do: name
+
+  defp ip_bytes(parts) when length(parts) == 4, do: :erlang.list_to_binary(parts)
+  defp ip_bytes(parts), do: for(part <- parts, into: <<>>, do: <<part::16>>)
 
   @doc """
   Build a signed contract bundle from a raw asset map. Lower-level
