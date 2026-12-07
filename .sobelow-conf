@@ -14,6 +14,8 @@
   # DOS.StringToAtom: Telemetry stream names come from the signed
   #   contract bundle (verified before any String.to_atom call), not
   #   arbitrary network input. Bundle authoring is operator-controlled.
+  #   HTTPC.Profiles names one :httpc profile per client certificate
+  #   and trust set the device itself holds (a hash of them).
   ignore: ["Traversal.FileModule", "Misc.BinToTerm", "DOS.StringToAtom"],
   ignore_files: [],
   details: nil,

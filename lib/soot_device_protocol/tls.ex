@@ -61,6 +61,24 @@ defmodule SootDeviceProtocol.TLS do
     :crypto.hash(:sha256, cert_pem |> decode_certs() |> List.first() || cert_pem)
   end
 
+  @doc """
+  A hash of what makes two sets of `client_opts/2` different
+  connections: the client certificate chain, the trust certificates and
+  the server name. A pooled connection may only be reused by a request
+  with the same key.
+  """
+  @spec connection_key(keyword()) :: binary()
+  def connection_key(ssl_opts) do
+    :crypto.hash(
+      :sha256,
+      :erlang.term_to_binary({
+        Keyword.get(ssl_opts, :cert, []),
+        ssl_opts |> Keyword.get(:cacerts, []) |> Enum.sort(),
+        Keyword.get(ssl_opts, :server_name_indication)
+      })
+    )
+  end
+
   # `:ssl` checks the certificate against the `server_name_indication`
   # value. For an IP literal it must be the address string: `:ssl` then
   # sends no SNI extension and matches iPAddress SANs.

@@ -47,6 +47,7 @@ defmodule SootDeviceProtocol.MixProject do
 
   def application do
     [
+      mod: {SootDeviceProtocol.Application, []},
       extra_applications: [:logger, :ssl, :inets]
     ]
   end

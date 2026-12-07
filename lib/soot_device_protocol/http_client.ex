@@ -26,7 +26,10 @@ defmodule SootDeviceProtocol.HTTPClient do
   server's chain against `:trust_pems` and its certificate against the
   URL's host name, and never to connect unverified
   (`SootDeviceProtocol.TLS.client_opts/2` builds such options for
-  `:ssl`).
+  `:ssl`). An implementation that keeps connections alive must not
+  reuse one for a request with a different `:cert_pem` (or different
+  `:trust_pems`): a TLS connection keeps the client certificate it was
+  opened with, whatever a later request passes.
 
   ## Response shape
 
