@@ -116,6 +116,27 @@ defmodule SootDeviceProtocol.MQTT.ClientTest do
       assert Client.connected?(client)
     end
 
+    test "waiting for a broker address is said once, not on every attempt" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          client =
+            start_supervised!(
+              {Client,
+               transport: TestTransport,
+               transport_opts: [connect: fn -> {:error, :no_broker} end],
+               initial_backoff_ms: 1,
+               max_backoff_ms: 2,
+               name: nil},
+              id: :no_broker
+            )
+
+          Process.sleep(50)
+          refute Client.connected?(client)
+        end)
+
+      assert [_, _] = String.split(log, "no broker to connect to")
+    end
+
     test "replaces a connection the transport calls stale, and only then" do
       test = self()
       {:ok, stale} = Agent.start_link(fn -> false end)

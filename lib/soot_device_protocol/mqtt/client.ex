@@ -10,8 +10,10 @@ defmodule SootDeviceProtocol.MQTT.Client do
   ## Connection lifecycle
 
   The client connects when it starts. If that fails (broker unreachable,
-  device not enrolled yet) it still starts, and retries with capped
-  exponential backoff with full jitter (`SootDeviceProtocol.Backoff`).
+  device not enrolled yet, no contract bundle that names the broker yet)
+  it still starts, and retries with capped exponential backoff with full
+  jitter (`SootDeviceProtocol.Backoff`). That it is waiting for
+  enrollment or for a broker address is logged once, not per attempt.
   When an established connection is lost it reconnects the same way.
 
   Subscriptions belong to the client, not to a connection: `subscribe/4`
@@ -61,6 +63,7 @@ defmodule SootDeviceProtocol.MQTT.Client do
       :backoff,
       :retry_timer,
       :stale_check_ms,
+      :waiting_for,
       subscriptions: [],
       watchers: %{}
     ]
@@ -288,7 +291,13 @@ defmodule SootDeviceProtocol.MQTT.Client do
   defp connect(%State{} = state) do
     case safe_connect(state) do
       {:ok, transport} ->
-        state = %{state | transport: transport, backoff: Backoff.reset(state.backoff)}
+        state = %{
+          state
+          | transport: transport,
+            backoff: Backoff.reset(state.backoff),
+            waiting_for: nil
+        }
+
         Events.emit([:soot_device, :mqtt, :connect], %{}, %{transport: state.transport_mod})
 
         case resubscribe(state) do
@@ -301,8 +310,7 @@ defmodule SootDeviceProtocol.MQTT.Client do
         end
 
       {:error, reason} ->
-        log_connect_failure(reason)
-        schedule_retry(state)
+        state |> log_connect_failure(reason) |> schedule_retry()
     end
   end
 
@@ -317,12 +325,27 @@ defmodule SootDeviceProtocol.MQTT.Client do
   end
 
   # Not failures: the device is waiting for enrollment, or for a
-  # contract bundle that names the broker.
-  defp log_connect_failure(reason) when reason in [:not_enrolled, :no_broker],
-    do: Logger.debug("soot_device_protocol mqtt not connecting yet: #{reason}")
+  # contract bundle that names the broker. Said once, not on every retry.
+  defp log_connect_failure(%State{waiting_for: reason} = state, reason), do: state
 
-  defp log_connect_failure(reason),
-    do: Logger.warning("soot_device_protocol mqtt connect failed: #{inspect(reason)}")
+  defp log_connect_failure(state, :not_enrolled) do
+    Logger.info("soot_device_protocol mqtt: not connecting until the device is enrolled")
+    %{state | waiting_for: :not_enrolled}
+  end
+
+  defp log_connect_failure(state, :no_broker) do
+    Logger.warning(
+      "soot_device_protocol mqtt: no broker to connect to; the contract bundle names none " <>
+        "(yet) and no :host is configured"
+    )
+
+    %{state | waiting_for: :no_broker}
+  end
+
+  defp log_connect_failure(state, reason) do
+    Logger.warning("soot_device_protocol mqtt connect failed: #{inspect(reason)}")
+    %{state | waiting_for: nil}
+  end
 
   defp safe_connect(state) do
     state.transport_mod.connect(state.transport_opts, self())
