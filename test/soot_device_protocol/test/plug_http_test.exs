@@ -39,7 +39,7 @@ defmodule SootDeviceProtocol.Test.PlugHTTPTest do
              PlugHTTP.request(
                :post,
                "https://host.test/ingest/s",
-               [{"x-sequence-start", "1"}],
+               [{"x-sequence-start", "1"}, {"x-sequence-end", "1"}],
                "x",
                plug: {Ingest, agent: ingest}
              )

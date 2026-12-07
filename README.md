@@ -41,14 +41,27 @@ which is why CI runs on `ubuntu-24.04`.
 storage = SootDeviceProtocol.Storage.Local.open!("/data/soot")
 trust = [File.read!("/data/pki/trust_chain.pem")]
 
-metrics = [
-  Telemetry.Metrics.last_value("sensor.environment.temperature_c"),
-  Telemetry.Metrics.counter("sensor.door.opened.count")
+streams = [
+  {"environment",
+   %{
+     mode: :batch,
+     interval_ms: 300_000,
+     resolution_s: 60,
+     metrics: [
+       %{field: "temperature_c", metric: "sensor.environment.temperature_c", type: :last_value}
+     ]
+   }},
+  {"door", %{mode: :immediate}}
 ]
 
 children = [
-  # Mobius is the on-device store. The host starts it.
-  {Mobius, metrics: metrics, persistence_dir: "/data", autosave_interval: 300},
+  # Mobius is the on-device store. The host starts it, with the metrics the
+  # streams bind (mobius_metrics/1 adds the report counters that tell a fresh
+  # last value from a stale one).
+  {Mobius,
+   metrics: SootDeviceProtocol.Telemetry.Pipeline.mobius_metrics(streams),
+   persistence_dir: "/data",
+   autosave_interval: 900},
   {SootDeviceProtocol.Supervisor,
    storage: storage,
    enrollment: [
@@ -72,19 +85,7 @@ children = [
    telemetry: [
      base_url: "https://soot.example.com",
      trust_pems: trust,
-     streams: [
-       {"environment",
-        %{
-          mode: :batch,
-          interval_ms: 300_000,
-          resolution_s: 60,
-          metrics: [
-            %{field: "temperature_c", metric: "sensor.environment.temperature_c", type: :last_value}
-          ],
-          static: %{"device_id" => "ACME-EU-WIDGET-0001-000001"}
-        }},
-       {"door", %{mode: :immediate}}
-     ]
+     streams: streams
    ]}
 ]
 
@@ -142,6 +143,51 @@ Mobius is the store for numeric data. A stream is in one of two modes:
 * **immediate** uploads each reported row at once. A small bounded in-memory
   outbox with backoff covers transient failures and is lost on restart.
 
+### Retries
+
+A batch is fixed before it is first sent: its rows and sequence range are
+persisted as the stream's pending batch, and every retry, including after a
+restart, sends exactly those bytes. Newer data waits for the next batch. The
+backend acknowledges an identical retry of a batch it already stored without
+storing it again, so a lost acknowledgement does not duplicate rows. A batch
+the backend rejects as invalid (`400 invalid_body`, `413`) is dropped rather
+than retried for ever.
+
+### Stale values
+
+Mobius holds a last value until it is replaced. To keep a sensor that stopped
+reporting from showing up as a flat line, a `:last_value` field is filled only
+if the metric was reported within `max_age_s` before the window's end
+(default: within the window). Otherwise the field is null, and a window
+missing a `required` field is skipped. Set `max_age_s: :infinity` on a binding
+for state that really does hold. This relies on a Mobius counter per
+last-value metric; `Pipeline.mobius_metrics/1` returns the definitions.
+
+### Before the clock is set
+
+Nothing is uploaded while the clock is not synchronised
+(`SootDeviceProtocol.Telemetry.Clock`; NervesTime is used when it is running,
+without being a dependency). Afterwards, immediate rows reported in the
+meantime go up with their real time, reconstructed from the monotonic clock.
+Batch windows recorded before the sync are dropped: Mobius stamped them with
+the wrong time and they cannot be re-dated. That is the stretch between boot
+and first time sync; data that must not be lost there belongs on an immediate
+stream.
+
+### Flash wear
+
+* A batch stream writes storage twice per uploaded batch (default every five
+  minutes).
+* An immediate stream does not write per row: it reserves sequence numbers in
+  blocks (`sequence_block`, default 100) and writes once per block. After a
+  crash the stream skips the rest of its block, so sequence numbers have gaps
+  but never repeat.
+* Mobius writes its whole history on every autosave. `autosave_interval: 900`
+  above is 96 writes a day; what is at stake is the batch backlog not yet
+  uploaded when power is cut, which is normally one upload interval and only
+  grows during an outage. Mobius's own default is no autosave (history saved
+  on clean shutdown only).
+
 ### What survives an outage
 
 Batch streams buffer nothing themselves; the backlog is whatever Mobius still
@@ -188,10 +234,12 @@ mix igniter.install soot_device_protocol
 ```
 
 generates a `<App>.SootDeviceConfig` helper that reads runtime config from
-the application environment, adds `SootDeviceProtocol.Supervisor` to the
-supervision tree, and seeds `config/config.exs` with env-overridable
-placeholders for the URLs, serial and storage paths. It wires enrollment and
-contract refresh; MQTT, shadow, commands and telemetry are added to
-`protocol_opts/1` by hand. For the declarative DSL use
+the application environment and seeds `config/config.exs` with env-overridable
+placeholders for the URLs, serial, credentials, trust chain, broker and storage
+paths, and adds Mobius and `SootDeviceProtocol.Supervisor` to the supervision
+tree. Enrollment and contract refresh run as generated; MQTT starts when
+`mqtt_host` is set, telemetry when `telemetry_streams` is configured.
+Shadow and commands handlers are yours to add to `protocol_opts/1` (there is a
+commented example). For the declarative DSL use
 `mix igniter.install soot_device` instead; the two installers are
 alternatives.

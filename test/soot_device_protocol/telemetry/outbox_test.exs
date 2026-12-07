@@ -39,12 +39,15 @@ defmodule SootDeviceProtocol.Telemetry.OutboxTest do
   test "prune/3 drops the oldest entries across streams until within the row budget", %{
     outbox: outbox
   } do
+    # oldest by arrival, whatever clock the rows were stamped with
+    Outbox.append(outbox, "b", 1, %{}, 1, {:monotonic, 5})
     Outbox.append(outbox, "a", 1, %{}, 1, 100)
-    Outbox.append(outbox, "b", 1, %{}, 1, 50)
-    Outbox.append(outbox, "a", 2, %{}, 1, 200)
+    Outbox.append(outbox, "a", 2, %{}, 1, 50)
 
+    assert Outbox.first_seq(outbox, "b") == 1
     assert Outbox.prune(outbox, 2, 1_000) == 1
     assert Outbox.take(outbox, "b", 10) == []
+    assert Outbox.first_seq(outbox, "b") == nil
     assert length(Outbox.take(outbox, "a", 10)) == 2
   end
 

@@ -14,10 +14,30 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   `:interval_ms` the pipeline reads the Mobius history after the
   stream's cursor, builds one row per `:resolution_s` window
   (`SootDeviceProtocol.Telemetry.Windows`), encodes the rows and POSTs
-  them. Only when the backend accepts a batch are the cursor (the end of
-  the last uploaded window) and the sequence high-water advanced and
-  persisted to storage, so a failed upload, or a restart, resumes from
-  the same window without skipping or repeating one.
+  them.
+
+  A batch is fixed before its first upload attempt: the rows, the
+  windows they cover and their sequence numbers are written to storage
+  as the stream's *pending batch*. Until the backend answers for it,
+  every attempt, also after a restart, sends exactly that batch, byte
+  for byte. Windows that complete in the meantime wait for the next
+  batch. Only when the backend accepts the pending batch do the cursor
+  (the end of the last uploaded window) and the sequence number advance.
+  This is what lets the backend recognise a retry of a batch it already
+  stored (the acknowledgement was lost) and not store it twice. Each
+  batch costs two storage writes: one to fix it, one to complete it.
+
+  ### Stale last values
+
+  A `:last_value` field is only filled for a window if the metric was
+  reported within `:max_age_s` before the window's end (default: the
+  resolution, that is, during the window itself). Otherwise the field is
+  null, and if it is `required` the window is skipped. A sensor that
+  stops reporting therefore stops producing values instead of repeating
+  its last one. The pipeline learns this from a Mobius counter on the
+  same metric, so Mobius has to be started with the definitions from
+  `mobius_metrics/1`. `max_age_s: :infinity` turns the check off for a
+  binding. See `SootDeviceProtocol.Telemetry.Windows`.
 
   Nothing is buffered here, so what survives an outage is what Mobius
   retains: with its default tiers, per-second snapshots for 2 minutes,
@@ -38,7 +58,43 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   straight away. If the upload fails the row waits in a bounded
   in-memory outbox (`SootDeviceProtocol.Telemetry.Outbox`) and is
   retried with backoff; the outbox is lost on restart and drops its
-  oldest rows when over `:outbox_rows` / `:outbox_bytes`.
+  oldest rows when over `:outbox_rows` / `:outbox_bytes`. A retry sends
+  the same rows under the same sequence range as the failed attempt;
+  rows reported since go into the following batch. (If the outbox has to
+  drop part of a batch that is being retried, it drops all of it.)
+
+  Sequence numbers of an immediate stream are not written to storage per
+  row, which would wear flash at the rate rows are reported. The
+  pipeline persists a high-water `:sequence_block` (default 100) ahead
+  and writes again only when the sequence reaches it: one write per 100
+  rows. After a restart the stream continues from the persisted
+  high-water, so numbers stay strictly increasing across a crash at the
+  price of a gap of at most one block, which the backend allows.
+
+  ## Before the clock is set
+
+  A device without a battery-backed clock boots with a wrong time.
+  Uploading then would stamp rows with it, so while
+  `:time_synchronized?` returns false (by default
+  `SootDeviceProtocol.Telemetry.Clock.synchronized?/0`, which asks
+  NervesTime when it is running) nothing is uploaded, no cursor moves,
+  and `flush/1` reports `:clock_unsynced`.
+
+  When the clock becomes right:
+
+    * Immediate rows reported in the meantime are uploaded with their
+      real time: each remembers the monotonic time of its report, and
+      the distance from that to now is taken off the now correct clock.
+    * Batch windows recorded before the clock was set are **dropped**
+      (a `[:soot_device, :pipeline, :drop]` event with reason
+      `:clock_unsynced`). Mobius stamped those snapshots with the wrong
+      time and they cannot be re-dated; uploading them would put
+      readings at times they were not taken. The stretch of wrong-clock
+      readings is remembered in storage, so the windows of a boot that
+      never got the time are also dropped after the next boot. What is
+      lost is the time between boot and first sync, typically seconds;
+      a device that needs that data should report it on an immediate
+      stream.
 
   ## Contract
 
@@ -61,7 +117,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
            resolution_s: 60,
            metrics: [
              %{field: "temperature_c", metric: "sensor.environment.temperature_c",
-               type: :last_value, tags: %{}}
+               type: :last_value, tags: %{}, max_age_s: 60}
            ],
            static: %{"device_id" => "ACME-0001"}
          }},
@@ -72,7 +128,9 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     * `:interval_ms` — batch cadence (default 5 minutes).
     * `:resolution_s` — batch window width in seconds (default 60).
     * `:metrics` — batch field bindings; `:type` is any
-      `t:SootDeviceProtocol.Telemetry.Windows.metric_type/0`.
+      `t:SootDeviceProtocol.Telemetry.Windows.metric_type/0`. A
+      `:last_value` binding takes `:max_age_s` (seconds or `:infinity`,
+      default the resolution).
     * `:static` — constant values merged into every row (for example a
       device id column).
     * `:timestamp_field` — the field that receives the row time: the
@@ -90,18 +148,24 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
 
   ## Responses
 
-    * 2xx — accepted.
+    * 2xx — accepted (now, or by an earlier attempt whose answer was
+      lost).
     * 409 `fingerprint_mismatch` — the schema changed. Calls
       `:on_contract_refresh` and backs off; immediate rows queued under
-      the old schema are dropped, batch data stays in Mobius and is
-      uploaded once the new contract arrives.
+      the old schema are dropped, a pending batch is discarded and its
+      windows are built again from Mobius once the new contract arrives.
     * 409 `sequence_regression` — the backend has seen a higher sequence
-      than this device remembers. The stream's sequence jumps past the
-      reported high-water and the upload is retried.
+      than this device remembers (its storage was lost). The stream's
+      sequence jumps past the reported high-water and the same rows are
+      sent again under new numbers.
+    * any other 409 — `:on_contract_refresh` is called and the same
+      batch retried with backoff.
+    * 400 `invalid_body`, 413 — the backend will never take this batch.
+      It is dropped (a `:drop` event) and the stream moves on.
     * 410, or 423 with status `retired` — the stream is gone. Queued
       immediate rows are dropped, `:on_contract_refresh` is called, the
       stream backs off.
-    * 429 — retried after the `retry-after` header.
+    * 429, and 503 with a `retry-after` header — retried after it.
     * anything else, and transport errors — retried with capped
       exponential backoff with full jitter.
 
@@ -123,6 +187,11 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     * `:trust_pems`, `:http_client`, `:http_opts`.
     * `:settle_s` — how long after a window ends before it is read
       (default 2 s, to let Mobius take the closing snapshot).
+    * `:sequence_block` — how many sequence numbers an immediate stream
+      reserves per storage write (default 100; 1 writes every row).
+    * `:time_synchronized?` — zero-arity function saying whether the
+      wall clock is right (default
+      `SootDeviceProtocol.Telemetry.Clock.synchronized?/0`).
     * `:reader`, `:clock` — test seams: a `(binding, cursor, upto)`
       function replacing the Mobius read, and a zero-arity function
       returning the time in microseconds since the epoch.
@@ -133,7 +202,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
 
   alias SootDeviceProtocol.Contract.Bundle
   alias SootDeviceProtocol.{Enrollment, Events, HTTPClient, Storage}
-  alias SootDeviceProtocol.Telemetry.{Descriptor, Encoder, MobiusReader, Outbox, Windows}
+  alias SootDeviceProtocol.Telemetry.{Clock, Descriptor, Encoder, MobiusReader, Outbox, Windows}
 
   @default_tick_interval_ms 5_000
   @default_batch_interval_ms 5 * 60_000
@@ -144,6 +213,9 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   @default_outbox_rows 1_000
   @default_outbox_bytes 1024 * 1024
   @default_settle_s 2
+  @default_sequence_block 100
+  # How stale the persisted end of an unsynchronised stretch may get.
+  @unsynced_persist_s 600
 
   defmodule Stream do
     @moduledoc false
@@ -160,6 +232,8 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       :backoff_ms,
       :retry_after,
       :next_due,
+      :pending,
+      reserved: 0,
       metrics: [],
       static: %{},
       totals: %{},
@@ -192,6 +266,10 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       :clock,
       :settle_s,
       :tick_timer,
+      :time_synchronized?,
+      :sequence_block,
+      :unsynced,
+      synced?: true,
       auto_flush?: true,
       streams: %{}
     ]
@@ -204,6 +282,44 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     case Keyword.get(opts, :name, __MODULE__) do
       nil -> GenServer.start_link(__MODULE__, opts)
       name -> GenServer.start_link(__MODULE__, opts, name: name)
+    end
+  end
+
+  @doc """
+  The `Telemetry.Metrics` definitions Mobius needs for the batch streams
+  in `streams` (the same `[{name, config}]` list as the `:streams`
+  option): one per binding, plus a counter for every `:last_value`
+  binding, which is how the pipeline knows when the value was last
+  reported. Pass them to Mobius when starting it.
+  """
+  @spec mobius_metrics([{atom() | String.t(), map()}]) :: [Telemetry.Metrics.t()]
+  def mobius_metrics(streams) do
+    for {_name, config} <- streams,
+        binding <- Map.get(config, :metrics, []),
+        metric <- binding_metrics(binding),
+        uniq: true do
+      metric
+    end
+  end
+
+  defp binding_metrics(%{metric: name, type: type} = binding) do
+    opts = [tags: binding |> Map.get(:tags, %{}) |> Map.keys()]
+
+    case type do
+      :last_value ->
+        counted? = Map.get(binding, :max_age_s) != :infinity
+
+        [Telemetry.Metrics.last_value(name, opts)] ++
+          if(counted?, do: [Telemetry.Metrics.counter(name, opts)], else: [])
+
+      :counter ->
+        [Telemetry.Metrics.counter(name, opts)]
+
+      :sum ->
+        [Telemetry.Metrics.sum(name, opts)]
+
+      summary when summary == :summary or is_tuple(summary) ->
+        [Telemetry.Metrics.summary(name, opts)]
     end
   end
 
@@ -250,6 +366,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     * `{:ok, rows, sequence_end}` — uploaded.
     * `:empty` — nothing to send.
     * `:awaiting_contract` — no fingerprint/descriptor yet.
+    * `:clock_unsynced` — nothing is uploaded until the clock is set.
     * `{:retry, reason}` — failed, will be retried.
     * `{:dropped, reason}` — rows were discarded.
   """
@@ -257,8 +374,10 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   def flush(server \\ __MODULE__), do: GenServer.call(server, :flush, 60_000)
 
   @doc """
-  Outbox counts plus, under `:streams`, each stream's mode, sequence,
-  cursor, outbox rows and whether it has a contract.
+  Outbox counts, `:clock_synchronized?`, and under `:streams` each
+  stream's mode, sequence, cursor, outbox rows, the sequence range of
+  its pending batch (`nil` or `{first, last}`) and whether it has a
+  contract.
   """
   @spec stats(GenServer.server()) :: map()
   def stats(server \\ __MODULE__), do: GenServer.call(server, :stats)
@@ -289,8 +408,12 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       reader: Keyword.get(opts, :reader, &MobiusReader.read(instance, &1, &2, &3)),
       clock: Keyword.get(opts, :clock, fn -> System.system_time(:microsecond) end),
       settle_s: Keyword.get(opts, :settle_s, @default_settle_s),
-      auto_flush?: Keyword.get(opts, :auto_flush?, true)
+      auto_flush?: Keyword.get(opts, :auto_flush?, true),
+      time_synchronized?: Keyword.get(opts, :time_synchronized?, &Clock.synchronized?/0),
+      sequence_block: max(1, Keyword.get(opts, :sequence_block, @default_sequence_block))
     }
+
+    state = %{state | unsynced: load_unsynced(state.storage)}
 
     contract = cached_contract(state.storage)
 
@@ -302,7 +425,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
         {name, name |> build_stream(config, state.storage) |> apply_stream_contract(contract)}
       end)
 
-    {:ok, schedule_tick(%{state | streams: streams})}
+    {:ok, %{state | streams: streams} |> observe_clock() |> schedule_tick()}
   end
 
   @impl true
@@ -319,20 +442,21 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
 
   def handle_call({:report, name, row}, _from, state) do
     name = normalize_name(name)
+    state = observe_clock(state)
 
     with {:ok, %Stream{} = stream} <- fetch_immediate(state, name),
-         at = state.clock.(),
+         at = report_time(state),
          seq = stream.sequence + 1,
          :ok <- validate_row(state, stream, seq, row, at) do
       bytes = :erlang.external_size(row)
       :ok = Outbox.append(state.outbox, name, seq, row, bytes, at)
-      dropped = Outbox.prune(state.outbox, state.outbox_rows, state.outbox_bytes)
-      :ok = Storage.put(state.storage, sequence_key(name), seq)
-
       Events.emit([:soot_device, :pipeline, :write], %{bytes: bytes}, %{stream: name, seq: seq})
-      if dropped > 0, do: emit_drop(name, dropped, :outbox_full)
 
-      state = put_stream(state, %{stream | sequence: seq})
+      state =
+        state
+        |> put_stream(reserve(state, %{stream | sequence: seq}))
+        |> prune_outbox(name)
+
       {:reply, {:ok, seq}, state, {:continue, {:upload, name}}}
     else
       {:error, _} = err -> {:reply, err, state}
@@ -360,12 +484,20 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
            sequence: stream.sequence,
            cursor: stream.cursor,
            rows: get_in(outbox, [:streams, name, :rows]) || 0,
+           pending: pending_range(stream),
            contract?: ready?(stream),
            fingerprint: stream.fingerprint
          }}
       end)
 
-    {:reply, %{rows: outbox.rows, bytes: outbox.bytes, streams: streams}, state}
+    stats = %{
+      rows: outbox.rows,
+      bytes: outbox.bytes,
+      clock_synchronized?: state.synced?,
+      streams: streams
+    }
+
+    {:reply, stats, state}
   end
 
   @impl true
@@ -417,6 +549,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   # ─── upload ─────────────────────────────────────────────────────────
 
   defp upload(state, name) do
+    state = observe_clock(state)
     stream = Map.fetch!(state.streams, name)
 
     cond do
@@ -424,123 +557,194 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
         invoke_refresh(state)
         {:awaiting_contract, put_stream(state, back_off(stream, state))}
 
+      not state.synced? ->
+        {:clock_unsynced, state}
+
       stream.mode == :batch ->
-        upload_batches(state, %{stream | next_due: monotonic_ms() + stream.interval_ms})
+        upload_batches(state, %{stream | next_due: monotonic_ms() + stream.interval_ms}, 0)
 
       true ->
-        upload_outbox(state, stream)
+        upload_outbox(state, stream, {0, nil})
     end
   end
 
   defp ready?(%Stream{fingerprint: fingerprint, descriptor: descriptor}),
     do: is_binary(fingerprint) and is_list(descriptor)
 
-  # Batch: read windows from Mobius, upload them in chunks of
-  # :max_batch_rows, persisting cursor and sequence after each accepted
-  # chunk.
-  defp upload_batches(state, %Stream{} = stream) do
+  # ─── batch streams ──────────────────────────────────────────────────
+  #
+  # A batch is fixed before its first upload attempt: the windows it
+  # covers, the rows, and their sequence numbers are stored (in memory
+  # and in storage) as the stream's pending batch. Every retry, also
+  # after a restart, sends exactly that batch; only when the backend has
+  # accepted it does the cursor move and the next batch get built.
+
+  defp upload_batches(state, %Stream{pending: nil} = stream, sent) do
     upto =
       Windows.last_complete(div(state.clock.(), 1_000_000) - state.settle_s, stream.resolution_s)
 
     case read_rows(state, stream, upto) do
       {:ok, []} ->
-        {:empty, put_stream(state, clear_backoff(stream))}
+        result = if sent > 0, do: {:ok, sent, stream.sequence}, else: :empty
+        {result, put_stream(state, clear_backoff(stream))}
 
       {:ok, rows} ->
-        {result, stream} =
-          upload_chunks(state, stream, Enum.chunk_every(rows, state.max_batch_rows))
-
-        {result, put_stream(state, stream)}
+        stream = prepare_batch(state, stream, Enum.take(rows, state.max_batch_rows))
+        upload_batches(state, stream, sent)
 
       {:error, reason} ->
         {{:retry, {:mobius, reason}}, put_stream(state, back_off(stream, state))}
     end
   end
 
-  defp upload_chunks(state, %Stream{} = stream, chunks) do
-    Enum.reduce_while(chunks, {{:ok, 0, stream.sequence}, stream}, fn chunk,
-                                                                      {{:ok, sent, _}, stream} ->
-      case upload_batch_chunk(state, stream, chunk) do
-        {{:ok, n, seq}, stream} -> {:cont, {{:ok, sent + n, seq}, stream}}
-        {other, stream} -> {:halt, {other, stream}}
-      end
-    end)
+  defp upload_batches(state, %Stream{pending: pending} = stream, sent) do
+    {seq_end, _row} = List.last(pending.entries)
+    rows = length(pending.entries)
+
+    case send_entries(state, stream, pending.entries) do
+      :ok ->
+        stream =
+          persist_progress(state, %{
+            clear_backoff(stream)
+            | cursor: pending.cursor,
+              totals: pending.totals,
+              sequence: seq_end,
+              pending: nil
+          })
+
+        upload_batches(state, stream, sent + rows)
+
+      {:encoder_error, reason} ->
+        Logger.warning(
+          "soot telemetry: dropping #{rows} window(s) of #{stream.name} " <>
+            "that do not fit its schema: #{inspect(reason)}"
+        )
+
+        emit_drop(stream.name, rows, :encoder_error)
+
+        stream =
+          persist_progress(state, %{
+            stream
+            | cursor: pending.cursor,
+              totals: pending.totals,
+              pending: nil
+          })
+
+        {{:dropped, {:encoder_error, reason}}, put_stream(state, stream)}
+
+      {:sequence_regression, seen} ->
+        # Our numbering is behind the backend's: this is a new batch
+        # under new numbers, covering the same windows.
+        base = max(stream.sequence, seen)
+
+        entries =
+          pending.entries
+          |> Enum.with_index(base + 1)
+          |> Enum.map(fn {{_old, row}, seq} -> {seq, row} end)
+
+        stream =
+          persist_progress(state, %{
+            stream
+            | sequence: base,
+              pending: %{pending | entries: entries}
+          })
+
+        {{:retry, :sequence_regression}, put_stream(state, stream)}
+
+      {:refresh, reason} ->
+        invoke_refresh(state)
+
+        # A batch refused for its schema was not stored; it is rebuilt
+        # from Mobius under the new one. Any other conflict keeps it.
+        stream =
+          if reason in [:fingerprint_mismatch, :stream_retired],
+            do: persist_progress(state, %{stream | pending: nil}),
+            else: stream
+
+        {{:retry, reason}, put_stream(state, back_off(stream, state))}
+
+      {:retry_after, ms, reason} ->
+        {{:retry, reason}, put_stream(state, %{stream | retry_after: monotonic_ms() + ms})}
+
+      {:retry, reason} ->
+        {{:retry, reason}, put_stream(state, back_off(stream, state))}
+    end
+  end
+
+  # Turn the next windows into the stream's pending batch, or, when none
+  # of them yields an uploadable row, move the cursor past them.
+  defp prepare_batch(state, %Stream{} = stream, windows) do
+    last = List.last(windows)
+    {suspect, trusted} = Enum.split_with(windows, &pre_sync?(state, stream, &1))
+    rows = Enum.map(trusted, &batch_row(stream, &1))
+    {complete, incomplete} = Enum.split_with(rows, &complete?(stream, &1))
+
+    if suspect != [], do: emit_drop(stream.name, length(suspect), :clock_unsynced)
+    if incomplete != [], do: emit_drop(stream.name, length(incomplete), :missing_required)
+
+    entries =
+      complete
+      |> Enum.with_index(stream.sequence + 1)
+      |> Enum.map(fn {row, seq} -> {seq, row} end)
+
+    if entries == [] do
+      persist_progress(state, %{stream | cursor: last.at, totals: last.totals})
+    else
+      pending = %{entries: entries, cursor: last.at, totals: last.totals}
+      persist_progress(state, %{stream | pending: pending})
+    end
   end
 
   defp read_rows(state, %Stream{} = stream, upto) do
-    stream.metrics
-    |> Enum.reduce_while({:ok, []}, fn binding, {:ok, acc} ->
+    with {:ok, series} <- read_series(state, stream, stream.metrics, upto),
+         {:ok, reports} <- read_series(state, stream, freshness_bindings(stream), upto) do
+      freshness =
+        Map.new(reports, fn {binding, samples} ->
+          {binding.field, %{reports: samples, max_age: binding.max_age_s || stream.resolution_s}}
+        end)
+
+      warn_uncounted(stream, series, freshness)
+
+      {:ok,
+       Windows.build(series,
+         resolution: stream.resolution_s,
+         cursor: stream.cursor,
+         upto: upto,
+         totals: stream.totals,
+         freshness: freshness
+       )}
+    end
+  end
+
+  defp read_series(state, %Stream{} = stream, bindings, upto) do
+    Enum.reduce_while(bindings, {:ok, []}, fn binding, {:ok, acc} ->
       case state.reader.(binding, stream.cursor, upto) do
         {:ok, samples} -> {:cont, {:ok, [{binding, samples} | acc]}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
-    |> case do
-      {:ok, series} ->
-        rows =
-          Windows.build(series,
-            resolution: stream.resolution_s,
-            cursor: stream.cursor,
-            upto: upto,
-            totals: stream.totals
-          )
+  end
 
-        {:ok, rows}
-
-      {:error, _} = err ->
-        err
+  # The report counters that tell whether a last value is fresh.
+  defp freshness_bindings(%Stream{metrics: metrics}) do
+    for %{type: :last_value, max_age_s: max_age} = binding <- metrics, max_age != :infinity do
+      %{binding | type: :counter}
     end
   end
 
-  defp upload_batch_chunk(state, %Stream{} = stream, chunk) do
-    last = List.last(chunk)
-    advanced = %{stream | cursor: last.at, totals: last.totals}
-
-    entries =
-      chunk
-      |> Enum.map(&batch_row(stream, &1))
-      |> Enum.filter(&complete?(stream, &1))
-      |> Enum.with_index(stream.sequence + 1)
-      |> Enum.map(fn {row, seq} -> {seq, row} end)
-
-    skipped = length(chunk) - length(entries)
-    if skipped > 0, do: emit_drop(stream.name, skipped, :missing_required)
-
-    if entries == [] do
-      # Nothing uploadable in these windows; move past them.
-      {{:ok, 0, stream.sequence}, persist_progress(state, advanced)}
-    else
-      {seq_end, _row} = List.last(entries)
-
-      case send_entries(state, stream, entries) do
-        :ok ->
-          advanced = clear_backoff(%{advanced | sequence: seq_end})
-          {{:ok, length(entries), seq_end}, persist_progress(state, advanced)}
-
-        {:encoder_error, reason} ->
-          Logger.warning(
-            "soot telemetry: dropping #{length(entries)} window(s) of #{stream.name} " <>
-              "that do not fit its schema: #{inspect(reason)}"
-          )
-
-          emit_drop(stream.name, length(entries), :encoder_error)
-          {{:dropped, {:encoder_error, reason}}, persist_progress(state, advanced)}
-
-        {:sequence_regression, seen} ->
-          stream = %{stream | sequence: max(stream.sequence, seen)}
-          :ok = Storage.put(state.storage, sequence_key(stream.name), stream.sequence)
-          {{:retry, :sequence_regression}, stream}
-
-        {:refresh, reason} ->
-          invoke_refresh(state)
-          {{:retry, reason}, back_off(stream, state)}
-
-        {:retry_after, ms, reason} ->
-          {{:retry, reason}, %{stream | retry_after: monotonic_ms() + ms}}
-
-        {:retry, reason} ->
-          {{:retry, reason}, back_off(stream, state)}
+  defp warn_uncounted(%Stream{} = stream, series, freshness) do
+    uncounted =
+      for {%{type: :last_value, field: field}, [_ | _]} <- series,
+          match?(%{reports: []}, freshness[field]) do
+        field
       end
+
+    if uncounted != [] do
+      Logger.warning(
+        "soot telemetry: stream #{stream.name} has last values for #{inspect(uncounted)} but " <>
+          "no report counter in Mobius, so they are treated as stale. Register the metrics " <>
+          "from SootDeviceProtocol.Telemetry.Pipeline.mobius_metrics/1 with Mobius."
+      )
     end
   end
 
@@ -568,66 +772,150 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     |> Enum.all?(fn f -> not f.required or f.monotonic or is_map_key(row, f.name) end)
   end
 
+  # One write holds everything a batch stream has to remember.
   defp persist_progress(state, %Stream{} = stream) do
-    :ok = Storage.put(state.storage, sequence_key(stream.name), stream.sequence)
-
     :ok =
       Storage.put(state.storage, cursor_key(stream.name), %{
         cursor: stream.cursor,
-        totals: stream.totals
+        totals: stream.totals,
+        sequence: stream.sequence,
+        pending: stream.pending
       })
 
     stream
   end
 
-  # Immediate: send what is queued, oldest first.
-  defp upload_outbox(state, %Stream{} = stream) do
-    case Outbox.take(state.outbox, stream.name, state.max_batch_rows) do
-      [] ->
-        {:empty, put_stream(state, clear_backoff(stream))}
+  defp pending_range(%Stream{pending: nil}), do: nil
 
-      queued ->
-        entries = Enum.map(queued, &{&1.seq, immediate_row(stream, &1)})
+  defp pending_range(%Stream{pending: %{entries: [{seq_start, _} | _] = entries}}),
+    do: {seq_start, entries |> List.last() |> elem(0)}
+
+  defp pending_range(%Stream{pending: %{seq_start: seq_start, seq_end: seq_end}}),
+    do: {seq_start, seq_end}
+
+  # ─── immediate streams ──────────────────────────────────────────────
+  #
+  # Rows wait in the outbox. A batch is the oldest rows at the time of
+  # its first attempt; rows reported while it is being retried go into
+  # the next batch, so a retry carries the same sequence range.
+
+  defp upload_outbox(state, %Stream{} = stream, {sent, sent_end}) do
+    case pending_rows(state, stream) do
+      {stream, []} ->
+        result = if sent > 0, do: {:ok, sent, sent_end}, else: :empty
+        {result, put_stream(state, clear_backoff(stream))}
+
+      {stream, queued} ->
+        entries = Enum.map(queued, &{&1.seq, immediate_row(state, stream, &1)})
         seq_end = List.last(queued).seq
 
-        {result, stream} =
-          case send_entries(state, stream, entries) do
-            :ok ->
-              :ok = Outbox.drop(state.outbox, stream.name, seq_end)
-              {{:ok, length(entries), seq_end}, clear_backoff(stream)}
+        case send_entries(state, stream, entries) do
+          :ok ->
+            :ok = Outbox.drop(state.outbox, stream.name, seq_end)
+            stream = clear_backoff(%{stream | pending: nil})
+            upload_outbox(state, stream, {sent + length(entries), seq_end})
 
-            {:encoder_error, reason} ->
-              drop_queued(state, stream, entries, seq_end, {:encoder_error, reason})
-
-            {:sequence_regression, seen} ->
-              {{:retry, :sequence_regression}, resequence(state, stream, queued, seen)}
-
-            {:refresh, reason} ->
-              invoke_refresh(state)
-              {dropped, stream} = drop_queued(state, stream, entries, seq_end, reason)
-              {dropped, back_off(stream, state)}
-
-            {:retry_after, ms, reason} ->
-              {{:retry, reason}, %{stream | retry_after: monotonic_ms() + ms}}
-
-            {:retry, reason} ->
-              {{:retry, reason}, back_off(stream, state)}
-          end
-
-        {result, put_stream(state, stream)}
+          other ->
+            {result, stream} = outbox_failure(state, stream, queued, entries, other)
+            {result, put_stream(state, stream)}
+        end
     end
   end
 
-  defp immediate_row(%Stream{} = stream, %{row: row, at: at}) do
+  defp outbox_failure(state, stream, queued, entries, failure) do
+    seq_end = List.last(queued).seq
+
+    case failure do
+      {:encoder_error, reason} ->
+        drop_queued(state, stream, entries, seq_end, {:encoder_error, reason})
+
+      {:sequence_regression, seen} ->
+        {{:retry, :sequence_regression}, resequence(state, stream, queued, seen)}
+
+      {:refresh, reason} when reason in [:fingerprint_mismatch, :stream_retired] ->
+        invoke_refresh(state)
+        {dropped, stream} = drop_queued(state, stream, entries, seq_end, reason)
+        {dropped, back_off(stream, state)}
+
+      {:refresh, reason} ->
+        invoke_refresh(state)
+        {{:retry, reason}, back_off(stream, state)}
+
+      {:retry_after, ms, reason} ->
+        {{:retry, reason}, %{stream | retry_after: monotonic_ms() + ms}}
+
+      {:retry, reason} ->
+        {{:retry, reason}, back_off(stream, state)}
+    end
+  end
+
+  # The rows of the pending batch, fixing a new one if there is none.
+  defp pending_rows(state, %Stream{} = stream) do
+    queued = Outbox.take(state.outbox, stream.name, state.max_batch_rows)
+
+    case {stream.pending, queued} do
+      {_, []} ->
+        {%{stream | pending: nil}, []}
+
+      {nil, [first | _]} ->
+        {%{stream | pending: %{seq_start: first.seq, seq_end: List.last(queued).seq}}, queued}
+
+      {%{seq_end: seq_end}, _} ->
+        case Enum.take_while(queued, &(&1.seq <= seq_end)) do
+          [] -> pending_rows(state, %{stream | pending: nil})
+          rows -> {stream, rows}
+        end
+    end
+  end
+
+  # Enforce the outbox budget. A pending batch is dropped whole or not
+  # at all, so that what is retried is always the batch first sent.
+  defp prune_outbox(state, reporting_stream) do
+    case Outbox.prune(state.outbox, state.outbox_rows, state.outbox_bytes) do
+      0 ->
+        state
+
+      dropped ->
+        emit_drop(reporting_stream, dropped, :outbox_full)
+
+        Enum.reduce(Map.values(state.streams), state, &drop_broken_pending(&2, &1))
+    end
+  end
+
+  defp drop_broken_pending(
+         state,
+         %Stream{mode: :immediate, pending: %{seq_start: seq_start, seq_end: seq_end}} = stream
+       ) do
+    if Outbox.first_seq(state.outbox, stream.name) == seq_start do
+      state
+    else
+      :ok = Outbox.drop(state.outbox, stream.name, seq_end)
+      put_stream(state, %{stream | pending: nil})
+    end
+  end
+
+  defp drop_broken_pending(state, _stream), do: state
+
+  defp immediate_row(state, %Stream{} = stream, %{row: row, at: at}) do
     stream.static
     |> Map.merge(stringify(row))
-    |> put_timestamp(stream, DateTime.from_unix!(at, :microsecond))
+    |> put_timestamp(stream, DateTime.from_unix!(wall_time(state, at), :microsecond))
   end
+
+  # A row reported before the clock was set carries the monotonic time
+  # of the report; now that the clock is right, that gives its real time.
+  defp wall_time(_state, at) when is_integer(at), do: at
+
+  defp wall_time(state, {:monotonic, reported}),
+    do: state.clock.() - (System.monotonic_time(:microsecond) - reported)
+
+  defp report_time(%State{synced?: true} = state), do: state.clock.()
+  defp report_time(_state), do: {:monotonic, System.monotonic_time(:microsecond)}
 
   defp drop_queued(state, stream, entries, seq_end, reason) do
     :ok = Outbox.drop(state.outbox, stream.name, seq_end)
     emit_drop(stream.name, length(entries), reason)
-    {{:dropped, reason}, stream}
+    {{:dropped, reason}, %{stream | pending: nil}}
   end
 
   # The backend has seen sequences above ours (our persisted high-water
@@ -642,8 +930,22 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
         seq + 1
       end)
 
-    :ok = Storage.put(state.storage, sequence_key(stream.name), sequence)
-    %{stream | sequence: sequence}
+    reserve(state, %{stream | sequence: sequence, pending: nil, reserved: 0})
+  end
+
+  # Immediate streams do not write the sequence number to storage for
+  # every row. They persist a high-water `:sequence_block` ahead and
+  # write again only when the sequence passes it; after a restart the
+  # stream continues from the persisted high-water, skipping whatever
+  # was left of the block.
+  defp reserve(_state, %Stream{sequence: sequence, reserved: reserved} = stream)
+       when sequence <= reserved,
+       do: stream
+
+  defp reserve(state, %Stream{} = stream) do
+    reserved = stream.sequence + state.sequence_block - 1
+    :ok = Storage.put(state.storage, sequence_key(stream.name), reserved)
+    %{stream | reserved: reserved}
   end
 
   defp rest_of_outbox(state, stream, queued) do
@@ -667,7 +969,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   defp validate_row(_state, %Stream{descriptor: nil}, _seq, _row, _at), do: :ok
 
   defp validate_row(state, %Stream{} = stream, seq, row, at) do
-    row = immediate_row(stream, %{row: row, at: at})
+    row = immediate_row(state, stream, %{row: row, at: at})
 
     case state.encoder.encode(stream.descriptor, [{seq, row}]) do
       {:ok, _} -> :ok
@@ -737,13 +1039,31 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
   defp classify(409, _, %{"error" => "sequence_regression"}, _, _),
     do: {:retry, :sequence_regression}
 
-  defp classify(409, _headers, _body, _seq_start, _state), do: {:refresh, :fingerprint_mismatch}
+  defp classify(409, _, %{"error" => "fingerprint_mismatch"}, _, _),
+    do: {:refresh, :fingerprint_mismatch}
+
+  defp classify(409, _headers, _body, _seq_start, _state), do: {:refresh, :conflict}
   defp classify(410, _headers, _body, _seq_start, _state), do: {:refresh, :stream_retired}
   defp classify(423, _, %{"status" => "retired"}, _, _), do: {:refresh, :stream_retired}
   defp classify(423, _headers, _body, _seq_start, _state), do: {:retry, :stream_paused}
 
   defp classify(429, headers, _body, _seq_start, state),
     do: {:retry_after, retry_after_ms(headers, state), :rate_limited}
+
+  # The backend decoded the batch and found it does not fit the schema,
+  # or it is larger than the backend accepts. Sending the same bytes
+  # again cannot succeed.
+  defp classify(400, _, %{"error" => "invalid_body"} = body, _, _),
+    do: {:encoder_error, {:rejected, Map.drop(body, ["error"])}}
+
+  defp classify(413, _headers, _body, _seq_start, _state),
+    do: {:encoder_error, {:rejected, :body_too_large}}
+
+  defp classify(503, headers, body, _seq_start, state) do
+    if Enum.any?(headers, fn {k, _} -> String.downcase(k) == "retry-after" end),
+      do: {:retry_after, retry_after_ms(headers, state), {:http_error, 503, body}},
+      else: {:retry, {:http_error, 503, body}}
+  end
 
   defp classify(status, _headers, body, _seq_start, _state),
     do: {:retry, {:http_error, status, body}}
@@ -799,21 +1119,24 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     mode = Map.get(config, :mode, :immediate)
     mode in [:batch, :immediate] || raise ArgumentError, "unknown stream mode #{inspect(mode)}"
 
-    {cursor, totals} = load_cursor(storage, name)
+    saved = load_progress(storage, name)
+    reserved = load_sequence(storage, name)
 
     stream = %Stream{
       name: name,
       mode: mode,
       interval_ms: Map.get(config, :interval_ms, @default_batch_interval_ms),
       resolution_s: Map.get(config, :resolution_s, @default_resolution_s),
-      metrics: config |> Map.get(:metrics, []) |> Enum.map(&normalize_binding/1),
+      metrics: config |> Map.get(:metrics, []) |> Enum.map(&normalize_binding/1) |> Enum.uniq(),
       static: config |> Map.get(:static, %{}) |> stringify(),
       timestamp_field: config |> Map.get(:timestamp_field) |> normalize_optional_name(),
       ingest_endpoint: Map.get(config, :ingest_endpoint, "/ingest/#{name}"),
       endpoint_pinned?: is_map_key(config, :ingest_endpoint),
-      sequence: load_sequence(storage, name),
-      cursor: cursor,
-      totals: totals,
+      sequence: if(mode == :batch, do: max(saved.sequence, reserved), else: reserved),
+      reserved: reserved,
+      cursor: saved.cursor,
+      totals: saved.totals,
+      pending: if(mode == :batch, do: saved.pending),
       next_due: monotonic_ms()
     }
 
@@ -831,7 +1154,8 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       field: normalize_name(field),
       metric: metric,
       type: type,
-      tags: Map.get(binding, :tags, %{})
+      tags: Map.get(binding, :tags, %{}),
+      max_age_s: Map.get(binding, :max_age_s)
     }
   end
 
@@ -918,15 +1242,124 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     end
   end
 
-  defp load_cursor(storage, name) do
+  defp load_progress(storage, name) do
     case Storage.get(storage, cursor_key(name)) do
-      {:ok, %{cursor: cursor, totals: totals}} when is_integer(cursor) and is_map(totals) ->
-        {cursor, totals}
+      {:ok, %{cursor: cursor, totals: totals} = saved} when is_map(totals) ->
+        %{
+          cursor: cursor,
+          totals: totals,
+          sequence: Map.get(saved, :sequence) || 0,
+          pending: valid_pending(Map.get(saved, :pending))
+        }
 
       _ ->
-        {nil, %{}}
+        %{cursor: nil, totals: %{}, sequence: 0, pending: nil}
     end
   end
+
+  defp valid_pending(%{entries: [_ | _], cursor: cursor, totals: totals} = pending)
+       when is_integer(cursor) and is_map(totals),
+       do: Map.take(pending, [:entries, :cursor, :totals])
+
+  defp valid_pending(_other), do: nil
+
+  # ─── clock ──────────────────────────────────────────────────────────
+  #
+  # `unsynced` describes the stretch of wall-clock readings taken while
+  # the clock was not synchronised: `from` (the reading at VM start),
+  # `to` (the last one seen), and whether the stretch is over
+  # (`resolved?`). Batch windows inside it are never uploaded. It is
+  # kept in storage so the windows of a boot that never got the time are
+  # still recognised after the next one.
+
+  defp observe_clock(%State{} = state) do
+    now = div(state.clock.(), 1_000_000)
+    synced? = state.time_synchronized?.() == true
+
+    unsynced =
+      case {synced?, state.unsynced} do
+        {false, nil} -> save_unsynced(state, %{from: now - uptime_s(), to: now, resolved?: false})
+        {false, %{} = range} -> extend_unsynced(state, range, now)
+        {true, %{resolved?: false} = range} -> resolve_unsynced(state, range)
+        {true, range} -> range
+      end
+
+    state = %{state | synced?: synced?, unsynced: unsynced}
+    if synced?, do: settle_unsynced(state, now), else: state
+  end
+
+  defp extend_unsynced(state, range, now) do
+    range = %{range | to: max(range.to, now), resolved?: false}
+
+    if range.to - Map.get(range, :saved_to, range.to) >= @unsynced_persist_s or
+         not is_map_key(range, :saved_to),
+       do: save_unsynced(state, range),
+       else: range
+  end
+
+  # Snapshots taken between the last unsynchronised reading and the
+  # clock being set are still stamped with the old time.
+  defp resolve_unsynced(state, range) do
+    slack = div(state.tick_interval_ms, 1_000) + state.settle_s + 1
+    save_unsynced(state, %{range | to: range.to + slack, resolved?: true})
+  end
+
+  defp save_unsynced(state, range) do
+    :ok =
+      Storage.put(state.storage, :telemetry_unsynced, Map.take(range, [:from, :to, :resolved?]))
+
+    Map.put(range, :saved_to, range.to)
+  end
+
+  # Once the clock is right: a cursor left in the future by a clock that
+  # ran ahead comes back to now, and the stretch is forgotten when every
+  # batch stream has moved past it.
+  defp settle_unsynced(%State{unsynced: nil} = state, _now), do: state
+
+  defp settle_unsynced(%State{unsynced: range} = state, now) do
+    streams =
+      Map.new(state.streams, fn
+        {name, %Stream{mode: :batch, pending: nil, cursor: cursor} = stream}
+        when is_integer(cursor) and cursor > now ->
+          {name, %{stream | cursor: Windows.last_complete(now, stream.resolution_s)}}
+
+        other ->
+          other
+      end)
+
+    passed? =
+      Enum.all?(streams, fn {_name, stream} ->
+        stream.mode != :batch or (is_integer(stream.cursor) and stream.cursor >= range.to)
+      end)
+
+    if passed? and now >= range.to do
+      :ok = Storage.delete(state.storage, :telemetry_unsynced)
+      %{state | streams: streams, unsynced: nil}
+    else
+      %{state | streams: streams}
+    end
+  end
+
+  defp load_unsynced(storage) do
+    case Storage.get(storage, :telemetry_unsynced) do
+      {:ok, %{from: from, to: to, resolved?: resolved?}}
+      when is_integer(from) and is_integer(to) ->
+        # An unresolved stretch from an earlier boot went on for an
+        # unknown time after it was last saved.
+        to = if resolved?, do: to, else: to + @unsynced_persist_s
+        %{from: from, to: to, resolved?: resolved?, saved_to: to}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp pre_sync?(%State{unsynced: %{from: from, to: to}}, %Stream{} = stream, %{at: at}),
+    do: at > from and at - stream.resolution_s < to
+
+  defp pre_sync?(_state, _stream, _window), do: false
+
+  defp uptime_s, do: div(elem(:erlang.statistics(:wall_clock), 0), 1_000)
 
   defp sequence_key(name), do: {:telemetry_sequence, name}
   defp cursor_key(name), do: {:telemetry_cursor, name}

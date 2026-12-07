@@ -6,15 +6,26 @@ defmodule SootDeviceProtocol.Test.Ingest do
   `SootDeviceProtocol.Test.PlugHTTP`.
 
   Every `POST /ingest/<stream>` is recorded, whatever the response;
-  `batches/1` returns them oldest first and `accepted/1` only those
-  answered 2xx.
+  `batches/1` returns them oldest first and `accepted/1` only those the
+  backend would have stored.
 
   ## Behavior
 
-  By default a batch is answered `204`, unless its `x-sequence-start` is
-  more than 16 below the highest `x-sequence-end` accepted so far for
-  the stream, which is answered `409 sequence_regression` as the real
-  backend does.
+  By default the sequence headers are handled as
+  `SootTelemetry.Ingest.Sequence` does, per stream:
+
+    * nothing stored yet, or `x-sequence-start` above the stored end:
+      stored, `204`;
+    * same start and same end as the last stored batch: a retry of a
+      batch already stored. `204`, not stored again (recorded with
+      `duplicate?: true`);
+    * same start, later end: `204`, stored (the real backend keeps only
+      the rows above its stored end);
+    * anything else at or below the stored end:
+      `409 sequence_regression` with `seen_high_water`.
+
+  The body is not validated here; `SootTelemetry.Plug.Ingest` decodes it
+  and checks it against the schema.
 
   Per-stream overrides via `set_response/3`:
 
@@ -25,6 +36,9 @@ defmodule SootDeviceProtocol.Test.Ingest do
     * `{:fingerprint_mismatch, expected}` — always that 409.
     * `{:stream_retired}` — 410.
     * `{:custom, status, body}` — any JSON response.
+    * `{:lost_ack, status}` — store the batch, but answer `status` (the
+      device never learns it was accepted). Applies once, then the
+      override is cleared.
 
   ## Recorded shape
 
@@ -33,6 +47,8 @@ defmodule SootDeviceProtocol.Test.Ingest do
         body: <bytes>,
         headers: [{"x-stream", "vibration"}, ...],
         status: 204,
+        stored?: true,
+        duplicate?: false,
         timestamp: ~U[2026-04-26 12:00:00Z]
       }
 
@@ -44,11 +60,9 @@ defmodule SootDeviceProtocol.Test.Ingest do
 
   @type t :: pid()
 
-  @sequence_grace_window 16
-
   @spec start() :: {:ok, t()}
   def start do
-    Agent.start_link(fn -> %{batches: [], responses: %{}, high_water: %{}} end)
+    Agent.start_link(fn -> %{batches: [], responses: %{}, last: %{}} end)
   end
 
   @spec start_link() :: {:ok, t()}
@@ -61,11 +75,11 @@ defmodule SootDeviceProtocol.Test.Ingest do
 
   @spec reset(t()) :: :ok
   def reset(agent),
-    do: Agent.update(agent, fn _ -> %{batches: [], responses: %{}, high_water: %{}} end)
+    do: Agent.update(agent, fn _ -> %{batches: [], responses: %{}, last: %{}} end)
 
   @doc "Recorded batches that were answered 2xx, oldest first."
   @spec accepted(t()) :: [map()]
-  def accepted(agent), do: agent |> batches() |> Enum.filter(&(&1.status in 200..299))
+  def accepted(agent), do: agent |> batches() |> Enum.filter(& &1.stored?)
 
   @doc "Decode a recorded batch's Arrow body into rows keyed by field name."
   @spec rows(map()) :: [map()]
@@ -100,7 +114,7 @@ defmodule SootDeviceProtocol.Test.Ingest do
       conn.req_headers
       |> Enum.map(fn {k, v} -> {String.downcase(k), v} end)
 
-    {status, resp_body} = respond(agent, stream, headers)
+    {status, resp_body, outcome} = respond(agent, stream, headers)
 
     Agent.update(agent, fn state ->
       entry = %{
@@ -108,12 +122,14 @@ defmodule SootDeviceProtocol.Test.Ingest do
         body: body,
         headers: headers,
         status: status,
+        stored?: outcome == :stored,
+        duplicate?: outcome == :duplicate,
         timestamp: DateTime.utc_now()
       }
 
       state
       |> Map.update!(:batches, fn list -> [entry | list] end)
-      |> record_high_water(stream, status, headers)
+      |> record_last(stream, outcome, headers)
     end)
 
     conn
@@ -134,50 +150,68 @@ defmodule SootDeviceProtocol.Test.Ingest do
     end
   end
 
+  # Returns {status, body, :stored | :duplicate | :refused}.
   defp respond(agent, stream, headers) do
-    {override, high_water} =
+    {override, last} =
       Agent.get(agent, fn state ->
-        {Map.get(state.responses, stream), Map.get(state.high_water, stream, 0)}
+        {Map.get(state.responses, stream), Map.get(state.last, stream)}
       end)
 
-    case override do
-      nil ->
-        sequence_checked(headers, high_water)
+    override(override, agent, stream, headers, last)
+  end
 
-      {:ok, status} ->
-        {status, ""}
+  defp override(nil, _agent, _stream, headers, last), do: sequence_checked(headers, last)
 
-      {:expect_fingerprint, expected} ->
-        if header(headers, "x-schema-fingerprint") == expected,
-          do: sequence_checked(headers, high_water),
-          else: fingerprint_mismatch(expected)
+  defp override({:ok, status}, _agent, _stream, _headers, _last), do: {status, "", stored(status)}
 
-      {:fingerprint_mismatch, expected} ->
-        fingerprint_mismatch(expected)
+  defp override({:expect_fingerprint, expected}, _agent, _stream, headers, last) do
+    if header(headers, "x-schema-fingerprint") == expected,
+      do: sequence_checked(headers, last),
+      else: fingerprint_mismatch(expected)
+  end
 
-      {:stream_retired} ->
-        {410, Jason.encode!(%{error: "stream_retired"})}
+  defp override({:fingerprint_mismatch, expected}, _agent, _stream, _headers, _last),
+    do: fingerprint_mismatch(expected)
 
-      {:custom, status, body} ->
-        {status, body}
+  defp override({:stream_retired}, _agent, _stream, _headers, _last),
+    do: {410, Jason.encode!(%{error: "stream_retired"}), :refused}
+
+  defp override({:custom, status, body}, _agent, _stream, _headers, _last),
+    do: {status, body, stored(status)}
+
+  defp override({:lost_ack, status}, agent, stream, headers, last) do
+    set_response(agent, stream, nil)
+    {_204, _body, outcome} = sequence_checked(headers, last)
+    {status, "", outcome}
+  end
+
+  defp stored(status) when status in 200..299, do: :stored
+  defp stored(_status), do: :refused
+
+  defp sequence_checked(headers, last) do
+    with {start, ""} <- Integer.parse(header(headers, "x-sequence-start") || ""),
+         {finish, ""} <- Integer.parse(header(headers, "x-sequence-end") || "") do
+      case last do
+        nil -> {204, "", :stored}
+        %{finish: high_water} when start > high_water -> {204, "", :stored}
+        %{start: ^start, finish: ^finish} -> {204, "", :duplicate}
+        %{start: ^start, finish: high_water} when finish > high_water -> {204, "", :stored}
+        %{finish: high_water} -> sequence_regression(high_water, start)
+      end
+    else
+      _ -> {400, Jason.encode!(%{error: "invalid_header"}), :refused}
     end
   end
 
-  defp sequence_checked(headers, high_water) do
-    case Integer.parse(header(headers, "x-sequence-start") || "") do
-      {start, ""} when start + @sequence_grace_window < high_water ->
-        body =
-          Jason.encode!(%{
-            error: "sequence_regression",
-            seen_high_water: high_water,
-            batch_start: start
-          })
+  defp sequence_regression(high_water, start) do
+    body =
+      Jason.encode!(%{
+        error: "sequence_regression",
+        seen_high_water: high_water,
+        batch_start: start
+      })
 
-        {409, body}
-
-      _ ->
-        {204, ""}
-    end
+    {409, body, :refused}
   end
 
   defp fingerprint_mismatch(expected) do
@@ -188,20 +222,19 @@ defmodule SootDeviceProtocol.Test.Ingest do
         hint: "GET /.well-known/soot/contract for the current schema descriptor"
       })
 
-    {409, body}
+    {409, body, :refused}
   end
 
-  defp record_high_water(state, stream, status, headers) when status in 200..299 do
-    case Integer.parse(header(headers, "x-sequence-end") || "") do
-      {finish, ""} ->
-        update_in(state.high_water, &Map.update(&1, stream, finish, fn hw -> max(hw, finish) end))
-
-      _ ->
-        state
+  defp record_last(state, stream, :stored, headers) do
+    with {start, ""} <- Integer.parse(header(headers, "x-sequence-start") || ""),
+         {finish, ""} <- Integer.parse(header(headers, "x-sequence-end") || "") do
+      put_in(state, [:last, stream], %{start: start, finish: finish})
+    else
+      _ -> state
     end
   end
 
-  defp record_high_water(state, _stream, _status, _headers), do: state
+  defp record_last(state, _stream, _outcome, _headers), do: state
 
   defp header(headers, name) do
     case List.keyfind(headers, name, 0) do

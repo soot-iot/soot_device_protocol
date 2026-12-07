@@ -43,6 +43,21 @@ framework.
   `Telemetry.Outbox`. Per-stream sequence persistence, capped
   exponential backoff, 409 → contract refresh, 409 sequence regression
   recovery, 410/423 and 429 handling.
+* Telemetry retries are exact: a batch (rows and sequence range) is
+  persisted before its first attempt and resent unchanged until the
+  backend answers, across restarts; `400 invalid_body` and `413` drop
+  the batch. `Test.Ingest` follows the backend's replay rules
+  (identical retry acknowledged, overlap is 409).
+* Stale last values: a `:last_value` field is null (or its window
+  skipped, when required) unless the metric was reported within
+  `max_age_s`; `Pipeline.mobius_metrics/1` returns the Mobius metrics
+  including the report counters this needs.
+* Unset clock: no uploads until the clock is synchronised
+  (`Telemetry.Clock`, NervesTime detected at runtime); immediate rows
+  are re-dated from the monotonic clock, pre-sync batch windows are
+  dropped.
+* Flash wear: immediate streams reserve sequence numbers in blocks
+  (`:sequence_block`) instead of writing storage per row.
 * `SootDeviceProtocol.Telemetry.Encoder.Arrow`: contract descriptor +
   rows → Arrow IPC stream (pure-Elixir `arrow`), covering every field
   type the backend allows; verified against ClickHouse `ArrowStream`.

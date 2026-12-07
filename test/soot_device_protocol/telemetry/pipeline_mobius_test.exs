@@ -20,17 +20,30 @@ defmodule SootDeviceProtocol.Telemetry.PipelineMobiusTest do
     ]
   }
 
+  @streams [
+    {"environment",
+     %{
+       mode: :batch,
+       resolution_s: 1,
+       fingerprint: "fp",
+       descriptor: @schema,
+       metrics: [
+         %{field: "temperature_c", metric: "sdp_mobius_test.env.temperature", type: :last_value},
+         %{field: "rain_mm", metric: "sdp_mobius_test.env.rain", type: :sum},
+         %{field: "latency_ms", metric: "sdp_mobius_test.env.latency", type: :summary},
+         %{field: "readings", metric: "sdp_mobius_test.env.count", type: :counter}
+       ]
+     }}
+  ]
+
   @moduletag :tmp_dir
 
   setup %{tmp_dir: tmp_dir} do
     instance = :"sdp_mobius_#{System.unique_integer([:positive])}"
 
-    metrics = [
-      Telemetry.Metrics.last_value("sdp_mobius_test.env.temperature"),
-      Telemetry.Metrics.sum("sdp_mobius_test.env.rain"),
-      Telemetry.Metrics.summary("sdp_mobius_test.env.latency"),
-      Telemetry.Metrics.counter("sdp_mobius_test.env.count")
-    ]
+    # last value, its report counter, sum, summary, counter
+    metrics = Pipeline.mobius_metrics(@streams)
+    assert length(metrics) == 5
 
     start_supervised!(
       {Mobius, mobius_instance: instance, metrics: metrics, persistence_dir: tmp_dir}
@@ -52,25 +65,7 @@ defmodule SootDeviceProtocol.Telemetry.PipelineMobiusTest do
        http_opts: [plug: {Ingest, agent: ctx.ingest}],
        auto_flush?: false,
        settle_s: 1,
-       streams: [
-         {"environment",
-          %{
-            mode: :batch,
-            resolution_s: 1,
-            fingerprint: "fp",
-            descriptor: @schema,
-            metrics: [
-              %{
-                field: "temperature_c",
-                metric: "sdp_mobius_test.env.temperature",
-                type: :last_value
-              },
-              %{field: "rain_mm", metric: "sdp_mobius_test.env.rain", type: :sum},
-              %{field: "latency_ms", metric: "sdp_mobius_test.env.latency", type: :summary},
-              %{field: "readings", metric: "sdp_mobius_test.env.count", type: :counter}
-            ]
-          }}
-       ]},
+       streams: @streams},
       id: make_ref()
     )
   end
@@ -100,8 +95,16 @@ defmodule SootDeviceProtocol.Telemetry.PipelineMobiusTest do
     first = rows(ctx)
     assert first |> Enum.map(& &1["rain_mm"]) |> Enum.sum() == 7.0
     assert first |> Enum.map(& &1["readings"]) |> Enum.sum() == 3
-    assert List.last(first)["temperature_c"] == 22.5
-    assert Enum.all?(first, &(&1["temperature_c"] in [21.5, 22.5]))
+    # Mobius goes on holding 22.5 in every snapshot, but a window only
+    # carries the temperature if it was reported in that window.
+    assert Enum.all?(first, fn row ->
+             if row["readings"] > 0,
+               do: row["temperature_c"] in [21.5, 22.5],
+               else: row["temperature_c"] == nil
+           end)
+
+    assert first |> Enum.map(& &1["temperature_c"]) |> Enum.reject(&is_nil/1) |> List.last() ==
+             22.5
 
     # Each latency value is the average of the observations in its window.
     latencies = first |> Enum.map(& &1["latency_ms"]) |> Enum.reject(&is_nil/1)
@@ -126,7 +129,9 @@ defmodule SootDeviceProtocol.Telemetry.PipelineMobiusTest do
 
     assert all |> Enum.map(& &1["rain_mm"]) |> Enum.sum() == 15.0
     assert all |> Enum.map(& &1["readings"]) |> Enum.sum() == 4
-    assert List.last(all)["temperature_c"] == 23.5
+
+    assert all |> Enum.map(& &1["temperature_c"]) |> Enum.reject(&is_nil/1) |> List.last() ==
+             23.5
   end
 
   test "a Mobius instance that is not running is a retry, not a crash", ctx do

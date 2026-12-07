@@ -19,26 +19,45 @@ defmodule SootDeviceProtocol.Telemetry.Outbox do
           seq: non_neg_integer(),
           row: map(),
           bytes: non_neg_integer(),
-          at: integer()
+          at: at()
         }
+
+  @typedoc """
+  When a row was reported: microseconds since the epoch, or, for a row
+  reported while the wall clock could not be trusted,
+  `{:monotonic, System.monotonic_time(:microsecond)}`, which the
+  pipeline converts once the clock is set.
+  """
+  @type at :: integer() | {:monotonic, integer()}
 
   @spec open() :: t()
   def open do
     %__MODULE__{table: :ets.new(:soot_telemetry_outbox, [:ordered_set, :protected])}
   end
 
-  @doc "Queue `row` for `stream` under `seq`. `at` is when it was reported (µs since the epoch)."
-  @spec append(t(), stream(), non_neg_integer(), map(), non_neg_integer(), integer()) :: :ok
+  @doc "Queue `row` for `stream` under `seq`. `at` is when it was reported."
+  @spec append(t(), stream(), non_neg_integer(), map(), non_neg_integer(), at()) :: :ok
   def append(%__MODULE__{table: table}, stream, seq, row, bytes, at) do
-    true = :ets.insert(table, {{stream, seq}, row, bytes, at})
+    # The last element orders rows across streams by arrival.
+    order = :erlang.unique_integer([:monotonic])
+    true = :ets.insert(table, {{stream, seq}, row, bytes, at, order})
     :ok
+  end
+
+  @doc "Sequence of the oldest entry of `stream`, or `nil`."
+  @spec first_seq(t(), stream()) :: non_neg_integer() | nil
+  def first_seq(%__MODULE__{} = outbox, stream) do
+    case take(outbox, stream, 1) do
+      [%{seq: seq}] -> seq
+      [] -> nil
+    end
   end
 
   @doc "The oldest `max_rows` entries of `stream`, oldest first."
   @spec take(t(), stream(), pos_integer()) :: [entry()]
   def take(%__MODULE__{table: table}, stream, max_rows) do
     spec = [
-      {{{stream, :"$1"}, :"$2", :"$3", :"$4"}, [],
+      {{{stream, :"$1"}, :"$2", :"$3", :"$4", :_}, [],
        [%{seq: :"$1", row: :"$2", bytes: :"$3", at: :"$4"}]}
     ]
 
@@ -52,7 +71,7 @@ defmodule SootDeviceProtocol.Telemetry.Outbox do
   @spec drop(t(), stream(), non_neg_integer()) :: :ok
   def drop(%__MODULE__{table: table}, stream, up_to_seq) do
     :ets.select_delete(table, [
-      {{{stream, :"$1"}, :_, :_, :_}, [{:"=<", :"$1", up_to_seq}], [true]}
+      {{{stream, :"$1"}, :_, :_, :_, :_}, [{:"=<", :"$1", up_to_seq}], [true]}
     ])
 
     :ok
@@ -66,7 +85,7 @@ defmodule SootDeviceProtocol.Telemetry.Outbox do
         }
   def stats(%__MODULE__{table: table}) do
     :ets.foldl(
-      fn {{stream, _seq}, _row, bytes, _at}, acc ->
+      fn {{stream, _seq}, _row, bytes, _at, _order}, acc ->
         per_stream =
           Map.update(acc.streams, stream, %{rows: 1, bytes: bytes}, fn s ->
             %{rows: s.rows + 1, bytes: s.bytes + bytes}
@@ -93,12 +112,18 @@ defmodule SootDeviceProtocol.Telemetry.Outbox do
     else
       table
       |> :ets.tab2list()
-      |> Enum.sort_by(fn {{_stream, seq}, _row, _bytes, at} -> {at, seq} end)
+      |> Enum.sort_by(fn {_key, _row, _bytes, _at, order} -> order end)
       |> drop_oldest(table, rows - max_rows, bytes - max_bytes, 0)
     end
   end
 
-  defp drop_oldest([{key, _row, bytes, _at} | rest], table, excess_rows, excess_bytes, dropped)
+  defp drop_oldest(
+         [{key, _row, bytes, _at, _order} | rest],
+         table,
+         excess_rows,
+         excess_bytes,
+         dropped
+       )
        when excess_rows > 0 or excess_bytes > 0 do
     :ets.delete(table, key)
     drop_oldest(rest, table, excess_rows - 1, excess_bytes - bytes, dropped + 1)
