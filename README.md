@@ -231,8 +231,12 @@ tagged integration suites:
   against Mosquitto with client certificates required. It needs Docker and
   starts and removes its own container (`test/integration/mqtt_broker_test.exs`).
   CI runs it.
-* `mix test --only clickhouse` inserts an encoded batch into a real ClickHouse;
-  see `test/integration/clickhouse_arrow_test.exs` for how to run it.
+* `mix test --only clickhouse` needs a ClickHouse server (the test files say
+  how to start one). `clickhouse_arrow_test.exs` inserts an encoded batch of
+  every field type; `backend_clickhouse_test.exs` runs the whole path with
+  nothing imitated: the pipeline uploads to the backend's ingest plug, its
+  ClickHouse writer inserts into a table created from the backend's DDL, and
+  the rows are read back with SQL.
 
 `Test.PKI.issue/3` takes `san:` (DNS names and IP tuples), since clients check
 the host name.
