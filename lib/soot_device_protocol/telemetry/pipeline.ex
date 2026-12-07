@@ -191,6 +191,10 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
     * `:on_contract_refresh` — zero-arity function.
     * `:cert_pem` / `:key_pem` — client identity; defaults to the
       operational identity enrollment persisted in `:storage`.
+    * `:require_identity` — when `true`, nothing is uploaded while
+      there is no client identity (not enrolled yet): the attempt is
+      `{:retry, :not_enrolled}` and the rows stay queued. Default
+      `false`; `SootDeviceProtocol.Supervisor` sets it to `true`.
     * `:trust_pems` — bootstrap trust anchors; the ones learned from
       contract bundles (`SootDeviceProtocol.Trust`) are added.
     * `:http_client`, `:http_opts`.
@@ -266,6 +270,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       :http_opts,
       :cert_pem,
       :key_pem,
+      :require_identity,
       :trust_pems,
       :outbox_rows,
       :outbox_bytes,
@@ -410,6 +415,7 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       http_opts: Keyword.get(opts, :http_opts, []),
       cert_pem: Keyword.get(opts, :cert_pem),
       key_pem: Keyword.get(opts, :key_pem),
+      require_identity: Keyword.get(opts, :require_identity, false),
       trust_pems: Keyword.get(opts, :trust_pems, []),
       outbox_rows: Keyword.get(opts, :outbox_rows, @default_outbox_rows),
       outbox_bytes: Keyword.get(opts, :outbox_bytes, @default_outbox_bytes),
@@ -1025,20 +1031,27 @@ defmodule SootDeviceProtocol.Telemetry.Pipeline do
       {"content-type", content_type}
     ]
 
+    identity = Enrollment.client_identity(state.storage, state.cert_pem, state.key_pem)
+
     opts =
       state.http_opts
-      |> Keyword.merge(Enrollment.client_identity(state.storage, state.cert_pem, state.key_pem))
+      |> Keyword.merge(identity)
       |> Keyword.merge(
         trust_pems: Trust.pems(state.storage, state.trust_pems),
         client: state.http_client
       )
 
-    case HTTPClient.request(:post, url, headers, body, opts) do
-      {:ok, {status, resp_headers, resp_body}} ->
-        classify(status, resp_headers, decode_error_body(resp_body), seq_start, state)
+    if identity == [] and state.require_identity do
+      # Nothing to present yet; the batch stays queued.
+      {:retry, :not_enrolled}
+    else
+      case HTTPClient.request(:post, url, headers, body, opts) do
+        {:ok, {status, resp_headers, resp_body}} ->
+          classify(status, resp_headers, decode_error_body(resp_body), seq_start, state)
 
-      {:error, reason} ->
-        {:retry, {:transport_error, reason}}
+        {:error, reason} ->
+          {:retry, {:transport_error, reason}}
+      end
     end
   end
 

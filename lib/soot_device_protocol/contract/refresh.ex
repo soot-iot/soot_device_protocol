@@ -42,6 +42,14 @@ defmodule SootDeviceProtocol.Contract.Refresh do
     * `:cert_pem` / `:key_pem` — client identity for mTLS. Defaults to
       the operational identity enrollment persisted in `:storage`, read
       on every request.
+    * `:require_identity` — when `true`, no request is made while
+      there is no client identity (the device is not enrolled yet):
+      a refresh then answers `{:error, :not_enrolled}` and is retried
+      with the failure backoff. Default `false`;
+      `SootDeviceProtocol.Supervisor` sets it to `true`, because the
+      backend serves the contract to holders of an operational
+      certificate. Leave it `false` for an endpoint that needs no
+      client certificate.
     * `:http_client` / `:http_opts` — pluggable HTTP adapter.
 
   ## Programmatic refresh
@@ -75,6 +83,8 @@ defmodule SootDeviceProtocol.Contract.Refresh do
       :interval_ms,
       :cert_pem,
       :key_pem,
+      :require_identity,
+      :waiting_logged?,
       :http_client,
       :http_opts,
       :timer,
@@ -125,6 +135,8 @@ defmodule SootDeviceProtocol.Contract.Refresh do
       interval_ms: Keyword.get(opts, :interval_ms, @default_interval_ms),
       cert_pem: Keyword.get(opts, :cert_pem),
       key_pem: Keyword.get(opts, :key_pem),
+      require_identity: Keyword.get(opts, :require_identity, false),
+      waiting_logged?: false,
       http_client: Keyword.get(opts, :http_client, HTTPClient.HTTPC),
       http_opts: Keyword.get(opts, :http_opts, []),
       current_fingerprint: fingerprint,
@@ -180,7 +192,27 @@ defmodule SootDeviceProtocol.Contract.Refresh do
 
   # ─── refresh flow ───────────────────────────────────────────────────
 
-  defp do_refresh(%State{} = state) do
+  defp do_refresh(%State{require_identity: true} = state) do
+    case Enrollment.client_identity(state.storage, state.cert_pem, state.key_pem) do
+      [] -> {{:error, :not_enrolled}, log_waiting(state)}
+      _identity -> fetch_and_apply(%{state | waiting_logged?: false})
+    end
+  end
+
+  defp do_refresh(%State{} = state), do: fetch_and_apply(state)
+
+  defp log_waiting(%State{waiting_logged?: true} = state), do: state
+
+  defp log_waiting(%State{} = state) do
+    Logger.info(
+      "soot_device_protocol contract refresh is waiting for enrollment: " <>
+        "no operational certificate to present yet"
+    )
+
+    %{state | waiting_logged?: true}
+  end
+
+  defp fetch_and_apply(%State{} = state) do
     outcome =
       Events.span([:soot_device, :contract, :refresh], %{url: state.url}, fn ->
         attempt_refresh(state)

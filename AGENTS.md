@@ -54,6 +54,11 @@ NIFs, no heavy dependencies.
   repo's `main` (`test/soot_contracts/device_seam_test.exs`); before pushing a
   change to bundle parsing, the test PKI or the refresher, run it from a
   scratch copy of soot_contracts with the dependency pointed at this tree.
+- A TLS connection is tied to the client certificate it was opened with.
+  `HTTPClient.HTTPC` picks its `:httpc` profile from a hash of the TLS options
+  (`HTTPC.Profiles`); never route two identities through one profile.
+  `test/soot_device_protocol/http_client/identity_change_test.exs` checks it
+  against a keep-alive TLS server.
 - `Test.PKI.build_bundle/2` and `Test.Backend` must keep producing the real
   asset shapes and enroll response; `test/soot_device_protocol/test/pki_bundle_test.exs`
   pins them.

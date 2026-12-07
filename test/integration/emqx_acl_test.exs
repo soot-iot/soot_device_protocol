@@ -45,7 +45,18 @@ defmodule SootDeviceProtocol.Integration.EmqxAclTest do
   alias AshMqtt.BrokerConfig
   alias AshMqtt.BrokerConfig.EMQX.{Api, Auth}
   alias AshMqtt.Runtime
-  alias SootDeviceProtocol.{Actions, Commands, Contract, Enrollment, MQTT, Shadow, Storage}
+
+  alias SootDeviceProtocol.{
+    Actions,
+    Commands,
+    Contract,
+    Enrollment,
+    MQTT,
+    Shadow,
+    Storage,
+    Topics
+  }
+
   alias SootDeviceProtocol.MQTT.Transport.EMQTT
   alias SootDeviceProtocol.Test.{Backend, PKI, PlugHTTP}
 
@@ -138,6 +149,25 @@ defmodule SootDeviceProtocol.Integration.EmqxAclTest do
 
       action(:report_fault,
         topic: "tenants/:tenant_id/devices/:device_id/actions/report_fault"
+      )
+
+      # Plain topics, by direction from the device's side.
+      topic("tenants/:tenant_id/devices/:device_id/events",
+        as: :events,
+        direction: :outbound,
+        qos: 1
+      )
+
+      topic("tenants/:tenant_id/devices/:device_id/notices",
+        as: :notices,
+        direction: :inbound
+      )
+
+      topic("tenants/:tenant_id/announcements",
+        as: :announcements,
+        direction: :inbound,
+        acl: :tenant_isolated,
+        payload_format: :opaque
       )
     end
   end
@@ -444,7 +474,21 @@ defmodule SootDeviceProtocol.Integration.EmqxAclTest do
         %{name: action.name, topic: action.topic, reply: action.reply == true, timeout: 5_000}
       end
 
+    topics =
+      for topic <- BrokerConfig.topics(Device) do
+        %{
+          pattern: topic.pattern,
+          as: topic.as,
+          direction: topic.direction,
+          qos: topic.qos || 1,
+          retain: topic.retain == true,
+          payload_format: topic.payload_format || :json,
+          acl: topic.acl || :device_owned
+        }
+      end
+
     [
+      topics: %{Device => topics},
       commands: %{Device => BrokerConfig.command_descriptors(Device)},
       actions: %{Device => actions},
       shadows: %{
@@ -559,7 +603,10 @@ defmodule SootDeviceProtocol.Integration.EmqxAclTest do
     n = System.unique_integer([:positive])
 
     names =
-      Map.new(~w(enrollment mqtt contract shadow commands actions)a, &{&1, :"emqx_#{&1}_#{n}"})
+      Map.new(
+        ~w(enrollment mqtt contract shadow commands actions topics)a,
+        &{&1, :"emqx_#{&1}_#{n}"}
+      )
 
     {:ok, storage} = Storage.Memory.open()
     bootstrap = PKI.issue(ctx.ca, "/CN=SERIAL-#{n}")
@@ -592,7 +639,8 @@ defmodule SootDeviceProtocol.Integration.EmqxAclTest do
          ] ++ http,
        shadow: [name: names.shadow, handlers: Keyword.get(opts, :shadow, %{})],
        commands: [name: names.commands, handlers: Keyword.get(opts, :commands, %{})],
-       actions: [name: names.actions]},
+       actions: [name: names.actions],
+       topics: [name: names.topics, handlers: Keyword.get(opts, :topics, %{})]},
       id: {:device, n}
     )
 
@@ -890,6 +938,83 @@ defmodule SootDeviceProtocol.Integration.EmqxAclTest do
 
       # The backend, which sees every topic, saw none of the forged messages.
       refute_received {:seen, _topic, ^forged}
+    end
+  end
+
+  describe "plain topics" do
+    test "the device publishes and subscribes by name, as the bundle declares", ctx do
+      test = self()
+      to_test = fn tag -> fn payload, meta -> send(test, {tag, payload, meta.topic}) end end
+
+      device =
+        start_device(ctx, topics: %{notices: to_test.(:notice), announcements: to_test.(:all)})
+
+      other = start_device(ctx, topics: %{notices: to_test.(:other_notice)})
+
+      subscribed = fn dev ->
+        dev.topics |> Topics.list() |> Enum.filter(& &1.subscribed?) |> Enum.map(& &1.name)
+      end
+
+      await(fn -> subscribed.(device) == ["announcements", "notices"] end, "device topics")
+      await(fn -> subscribed.(other) == ["notices"] end, "the other device's topics")
+
+      assert %{topic: events, direction: :outbound, qos: 1, retain: false} =
+               Enum.find(Topics.list(device.topics), &(&1.name == "events"))
+
+      assert events == topic(device, "events")
+
+      :ok =
+        Runtime.Client.dispatch(ctx.client, "tenants/+/devices/+/events", fn message ->
+          send(test, {:event, message.topic, message.payload, message.content_type})
+          :ok
+        end)
+
+      # device to backend
+      assert :ok = Topics.publish(device.topics, :events, %{"door" => "open"})
+      assert_receive {:event, ^events, body, "application/json"}, 5_000
+      assert Jason.decode!(body) == %{"door" => "open"}
+
+      # backend to one device
+      notices = topic(device, "notices")
+      :ok = Runtime.Client.publish(ctx.client, notices, ~s({"text":"hello"}), qos: 1)
+      assert_receive {:notice, %{"text" => "hello"}, ^notices}, 5_000
+      refute_received {:other_notice, _, _}
+
+      # backend to the tenant; only the device with a handler hears it
+      everyone = "tenants/#{device.tenant_id}/announcements"
+      :ok = Runtime.Client.publish(ctx.client, everyone, "maintenance at 02:00", qos: 1)
+      assert_receive {:all, "maintenance at 02:00", ^everyone}, 5_000
+
+      # the declared direction is enforced on the device ...
+      assert {:error, {:not_publishable, :inbound}} = Topics.publish(device.topics, :notices, %{})
+
+      assert {:error, {:not_subscribable, :outbound}} =
+               Topics.subscribe(device.topics, :events, to_test.(:x))
+
+      assert {:error, :unknown_topic} = Topics.publish(device.topics, :anything, %{})
+      assert {:error, :unknown_topic} = Topics.subscribe(device.topics, :anything, to_test.(:x))
+
+      # ... and by the broker, for a device that goes around it
+      assert {:error, {:publish_refused, 0x87}} =
+               MQTT.Client.publish(device.mqtt, notices, ~s({"text":"forged"}), qos: 1)
+
+      assert {:error, {:publish_refused, 0x87}} =
+               MQTT.Client.publish(device.mqtt, topic(other, "events"), "{}", qos: 1)
+
+      assert {:error, {:subscribe_refused, _}} =
+               MQTT.Client.subscribe(device.mqtt, topic(other, "notices"), 1, fn _ -> :ok end)
+
+      assert {:error, {:subscribe_refused, _}} =
+               MQTT.Client.subscribe(device.mqtt, events, 1, fn _ -> :ok end)
+
+      refute_received {:notice, %{"text" => "forged"}, _}
+      refute_received {:other_notice, _, _}
+
+      # a handler added while running
+      assert :ok = Topics.unsubscribe(device.topics, :notices)
+      assert :ok = Topics.subscribe(device.topics, :notices, to_test.(:again))
+      :ok = Runtime.Client.publish(ctx.client, notices, ~s({"text":"again"}), qos: 1)
+      assert_receive {:again, %{"text" => "again"}, ^notices}, 5_000
     end
   end
 

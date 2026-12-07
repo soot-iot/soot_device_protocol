@@ -19,6 +19,7 @@ this layer and starts the same processes.
 | Shadow desired/delta/reported/get, on the bundle's topics | `SootDeviceProtocol.Shadow.Sync` |
 | Commands from the backend, answered on the MQTT 5 response topic | `SootDeviceProtocol.Commands.Dispatcher` |
 | Calls to backend-served actions | `SootDeviceProtocol.Actions` |
+| Plain declared topics: publish and subscribe by name | `SootDeviceProtocol.Topics` |
 | Payload formats: json, cbor, arrow_ipc, opaque, empty | `SootDeviceProtocol.Payload` |
 | Telemetry upload as Arrow IPC | `SootDeviceProtocol.Telemetry.Pipeline` |
 | Key/value persistence (file system or ETS) | `SootDeviceProtocol.Storage` |
@@ -87,6 +88,7 @@ children = [
    shadow: [handlers: %{led: fn value, _meta -> MyApp.Led.set(value) end}],
    commands: [handlers: %{"reboot" => fn _payload, _meta -> MyApp.reboot() end}],
    actions: [],
+   topics: [handlers: %{"notices" => fn payload, _meta -> MyApp.notice(payload) end}],
    telemetry: [
      base_url: "https://soot.example.com",
      trust_pems: trust,
@@ -106,12 +108,23 @@ SootDeviceProtocol.Telemetry.Pipeline.report("door", %{open: true})
 
 # an action the backend serves over MQTT
 {:ok, config} = SootDeviceProtocol.Actions.call("claim_config", %{slot: 1})
+
+# a plain topic the backend declared `direction: :outbound`
+:ok = SootDeviceProtocol.Topics.publish("events", %{door: "open"})
 ```
 
 Contract refresh, the telemetry pipeline and the MQTT client present the
 operational identity that enrollment stored; no certificate needs to be passed
 to them, and the private key is handed to `:ssl` in memory, never written to a
 file.
+
+Under the supervisor, contract refresh and telemetry upload wait for
+enrollment: until there is an operational certificate they make no request
+(`require_identity: true`; a refresh answers `{:error, :not_enrolled}`, rows
+stay queued), and the contract is fetched as soon as enrollment succeeds. The
+backend serves both endpoints only to a client with an operational
+certificate. Pass `require_identity: false` to a component whose endpoint is
+open. Started on their own, the two components default to `false`.
 
 ## Identity
 
@@ -134,6 +147,13 @@ the trusted CA certificates and its certificate against the host being
 connected to (`SootDeviceProtocol.TLS`). There is no switch to relax this. A
 server reached by IP address needs an `iPAddress` subject alternative name; an
 `https` request without trust certificates is refused before it is made.
+
+A TLS connection belongs to the client certificate it was opened with. The
+default HTTP client (`SootDeviceProtocol.HTTPClient.HTTPC`) keeps connections
+alive, but only reuses one for requests with the same client certificate and
+trust certificates: a request made after enrollment, or after the stored
+certificate was replaced, opens a new connection as the new identity. Another
+`SootDeviceProtocol.HTTPClient` implementation has to give the same guarantee.
 
 Trusted are (`SootDeviceProtocol.Trust`):
 
@@ -176,8 +196,9 @@ A subscription or a QoS 1/2 publish the broker's ACL denies comes back as
 
 ### Topics come from the contract bundle
 
-There are no default topics. Shadow, commands and actions take theirs from
-`shadow.json`, `commands.json` and `actions.json`, fill the `:tenant_id` and
+There are no default topics. Shadow, commands, actions and plain topics take
+theirs from `shadow.json`, `commands.json`, `actions.json` and `topics.json`,
+fill the `:tenant_id` and
 `:device_id` placeholders with the enrolled identity, and use the declared QoS,
 retain flags and payload formats. Without a bundle entry nothing is subscribed
 or published. Each component reads the cached bundle at start and is handed
@@ -199,7 +220,15 @@ subscribes what is new.
   `reply: true` action, waits for the answer on `<topic>/reply/<id>` up to the
   declared timeout.
 
-A command, action or shadow in a format this build cannot handle (`cbor`
+* **Plain topics** (`Topics`): `publish/4` to a topic declared `:outbound` or
+  `:bidirectional`, `subscribe/3` (or `handlers:` at start) to one declared
+  `:inbound` or `:bidirectional`, by the declaration's `as` name, with its
+  QoS, retain flag and payload format. A name the bundle does not list is
+  `{:error, :unknown_topic}`; the wrong direction is
+  `{:error, {:not_publishable | :not_subscribable, direction}}`. Publishing on
+  a pattern with a wildcard takes the concrete topic as `topic:`.
+
+A command, action, topic or shadow in a format this build cannot handle (`cbor`
 without the `:cbor` dependency) is not set up, and an error says so when the
 bundle is applied.
 

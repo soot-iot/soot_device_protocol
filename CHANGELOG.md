@@ -5,6 +5,37 @@
 Initial public release. Imperative device-side runtime for the Soot
 framework.
 
+### One TLS connection, one identity
+
+* `HTTPClient.HTTPC` no longer reuses a kept-alive connection across a
+  change of client certificate (or of trust certificates). It used one
+  `:httpc` profile for everything, so a connection the contract
+  refresher opened before enrollment, without a certificate, carried
+  every later request and the backend answered them all 403. Each
+  combination of client certificate and trust set now has its own
+  profile, derived from `:profile`
+  (`SootDeviceProtocol.HTTPClient.HTTPC.Profiles`, started by the new
+  `SootDeviceProtocol.Application`); idle connections close after 30
+  seconds, unused profiles are stopped after ten minutes. Tested
+  against a keep-alive TLS server that records the peer certificate of
+  every request.
+* `Contract.Refresh` and `Telemetry.Pipeline` take `:require_identity`:
+  no request while the device has no client certificate
+  (`{:error, :not_enrolled}`, `{:retry, :not_enrolled}`).
+  `SootDeviceProtocol.Supervisor` sets it to `true` for both (override
+  per component) and asks for the contract as soon as enrollment
+  succeeds.
+
+### Plain topics
+
+* `SootDeviceProtocol.Topics` (supervisor option `:topics`):
+  `publish/4`, `subscribe/3`, `unsubscribe/2` and `list/1` for the
+  `topic` declarations of `topics.json`, by their `as` name, with the
+  declared direction, QoS, retain flag and payload format, the pattern
+  filled with the device's identity. Names that are not in the bundle
+  are refused. Covered against a real EMQX in
+  `test/integration/emqx_acl_test.exs`.
+
 ### Device and backend speak the same MQTT contract
 
 * Enrollment stores `tenant_id` (and `serial`) next to `device_id`, in

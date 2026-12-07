@@ -92,7 +92,8 @@ defmodule SootDeviceProtocol.Test.BackendTest do
     assert identity.chain_pem == identity.cert_pem <> ctx.ca.cert_pem
     assert {:ok, "DEV-42"} = Storage.get(ctx.storage, :serial)
 
-    assert {:ok, :updated} = Contract.Refresh.refresh(:backend_test_contract)
+    # Enrollment already asked for the contract; this waits for it.
+    assert {:ok, _} = Contract.Refresh.refresh(:backend_test_contract)
 
     assert %{streams: %{"door" => %{contract?: true, fingerprint: "fp-door"}}} =
              Pipeline.stats(:backend_test_pipeline)
@@ -117,7 +118,11 @@ defmodule SootDeviceProtocol.Test.BackendTest do
 
   test "put_streams/2 publishes a new bundle", ctx do
     start_supervised!({SootDeviceProtocol.Supervisor, ctx.opts})
-    assert {:ok, :updated} = Contract.Refresh.refresh(:backend_test_contract)
+
+    # Not before the device has a certificate to ask with.
+    assert {:error, :not_enrolled} = Contract.Refresh.refresh(:backend_test_contract)
+    assert {:ok, :enrolled} = Enrollment.ensure_enrolled(:backend_test_enrollment)
+    assert {:ok, _} = Contract.Refresh.refresh(:backend_test_contract)
     assert {:ok, :unchanged} = Contract.Refresh.refresh(:backend_test_contract)
 
     Backend.put_streams(ctx.backend, [Map.put(@door, :fingerprint, "fp-door-v2")])

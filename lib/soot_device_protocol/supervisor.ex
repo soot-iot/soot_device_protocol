@@ -8,6 +8,7 @@ defmodule SootDeviceProtocol.Supervisor do
       ├─ Shadow.Sync
       ├─ Commands.Dispatcher
       ├─ Actions
+      ├─ Topics
       └─ Telemetry.Pipeline
 
   Storage is opened by the caller and passed in. Mobius, which the
@@ -21,8 +22,9 @@ defmodule SootDeviceProtocol.Supervisor do
   from the bundle:
 
     * `Telemetry.Pipeline.apply_contract/2` — stream schemas;
-    * `Shadow.Sync.apply_contract/2`, `Commands.Dispatcher.apply_contract/2`
-      and `Actions.apply_contract/2` — topics, formats, QoS; each
+    * `Shadow.Sync.apply_contract/2`, `Commands.Dispatcher.apply_contract/2`,
+      `Actions.apply_contract/2` and `Topics.apply_contract/2` — topics,
+      formats, QoS; each
       unsubscribes from what is gone and subscribes to what is new;
     * `MQTT.Client.refresh/1` — the bundle may name the broker.
 
@@ -32,6 +34,17 @@ defmodule SootDeviceProtocol.Supervisor do
   (`MQTT.Client.refresh/1` and each MQTT component's `refresh/1`): the
   topics need the identity enrollment produces. In the other direction the pipeline's
   `:on_contract_refresh` defaults to forcing a refresh.
+
+  ## Before enrollment
+
+  The backend's contract and ingest endpoints only answer a client that
+  presents an operational certificate. `Contract.Refresh` and
+  `Telemetry.Pipeline` are therefore started with `require_identity:
+  true` unless their options say otherwise: until enrollment has stored
+  a certificate they make no request (telemetry is queued), and the
+  contract is fetched as soon as enrollment succeeds. Pass
+  `require_identity: false` to a component whose endpoint is open to
+  clients without a certificate.
 
   ## Options
 
@@ -53,17 +66,28 @@ defmodule SootDeviceProtocol.Supervisor do
                             `SootDeviceProtocol.Commands.Dispatcher.start_link/1`.
     * `:actions`          — keyword passed to
                             `SootDeviceProtocol.Actions.start_link/1`.
+    * `:topics`           — keyword passed to
+                            `SootDeviceProtocol.Topics.start_link/1`.
     * `:telemetry`        — keyword passed to
                             `SootDeviceProtocol.Telemetry.Pipeline.start_link/1`.
 
   Every component except enrollment is left out when its option is
-  absent, `nil` or `:disabled`. Shadow, commands and actions need
+  absent, `nil` or `:disabled`. Shadow, commands, actions and topics need
   `:mqtt`; their `:mqtt_client` defaults to the MQTT client's name.
   """
 
   use Supervisor
 
-  alias SootDeviceProtocol.{Actions, Commands, Contract, Enrollment, MQTT, Shadow, Telemetry}
+  alias SootDeviceProtocol.{
+    Actions,
+    Commands,
+    Contract,
+    Enrollment,
+    MQTT,
+    Shadow,
+    Telemetry,
+    Topics
+  }
 
   @spec start_link(keyword()) :: Supervisor.on_start()
   def start_link(opts) do
@@ -91,7 +115,8 @@ defmodule SootDeviceProtocol.Supervisor do
       [
         {Shadow.Sync, enabled(opts, :shadow)},
         {Commands.Dispatcher, enabled(opts, :commands)},
-        {Actions, enabled(opts, :actions)}
+        {Actions, enabled(opts, :actions)},
+        {Topics, enabled(opts, :topics)}
       ]
       |> Enum.reject(fn {_mod, child_opts} -> is_nil(child_opts) end)
       |> Enum.map(fn {mod, child_opts} ->
@@ -99,13 +124,21 @@ defmodule SootDeviceProtocol.Supervisor do
       end)
 
     telemetry = enabled(opts, :telemetry)
-    telemetry = telemetry && Keyword.put_new(telemetry, :storage, storage)
 
-    {contract, telemetry} =
-      wire(enabled(opts, :contract_refresh), telemetry, components, mqtt_name)
+    telemetry =
+      telemetry &&
+        telemetry
+        |> Keyword.put_new(:storage, storage)
+        |> Keyword.put_new(:require_identity, true)
+
+    contract = enabled(opts, :contract_refresh)
+    contract = contract && Keyword.put_new(contract, :require_identity, true)
+    refresher = contract && Keyword.get(contract, :name, Contract.Refresh)
+
+    {contract, telemetry} = wire(contract, telemetry, components, mqtt_name)
 
     [
-      {Enrollment, enrollment(opts, storage, components, mqtt_name)},
+      {Enrollment, enrollment(opts, storage, components, mqtt_name, refresher)},
       {MQTT.Client, mqtt && with_transport_storage(mqtt, storage)},
       {Contract.Refresh, contract && Keyword.put_new(contract, :storage, storage)}
     ]
@@ -115,7 +148,9 @@ defmodule SootDeviceProtocol.Supervisor do
   end
 
   # Once enrolled there is an identity to connect and fill topics with.
-  defp enrollment(opts, storage, components, mqtt_name) do
+  # The contract is only served to an enrolled device, so it is asked
+  # for right away.
+  defp enrollment(opts, storage, components, mqtt_name, refresher) do
     enrollment = opts |> Keyword.get(:enrollment, []) |> Keyword.put_new(:storage, storage)
     on_enrolled = Keyword.get(enrollment, :on_enrolled)
     names = for {mod, child_opts} <- components, do: {mod, Keyword.get(child_opts, :name, mod)}
@@ -124,6 +159,7 @@ defmodule SootDeviceProtocol.Supervisor do
       if on_enrolled, do: on_enrolled.()
       if mqtt_name, do: MQTT.Client.refresh(mqtt_name)
       Enum.each(names, fn {mod, name} -> mod.refresh(name) end)
+      if refresher, do: Contract.Refresh.force_refresh(refresher)
     end)
   end
 

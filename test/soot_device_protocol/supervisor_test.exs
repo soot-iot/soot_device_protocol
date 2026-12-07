@@ -142,6 +142,7 @@ defmodule SootDeviceProtocol.SupervisorTest do
             url: url,
             trust_pems: [ctx.ca.cert_pem],
             auto_refresh: false,
+            require_identity: false,
             on_change: fn bundle -> send(test, {:on_change, bundle.fingerprint}) end,
             name: refresher
           ] ++ http,
@@ -149,6 +150,7 @@ defmodule SootDeviceProtocol.SupervisorTest do
           [
             base_url: "https://example.test",
             auto_flush?: false,
+            require_identity: false,
             streams: [{"door", %{mode: :immediate}}],
             name: pipeline
           ] ++ http
@@ -169,6 +171,87 @@ defmodule SootDeviceProtocol.SupervisorTest do
       Enum.find(FakeHTTP.requests(ctx.http), &(&1.method == :post and &1.url =~ "/ingest/door"))
 
     assert {"x-schema-fingerprint", "fp-door"} in post.headers
+
+    Supervisor.stop(sup)
+  end
+
+  test "contract and telemetry wait for enrollment, then the contract is fetched", ctx do
+    schema = %{fields: [%{name: "ts", type: "timestamp_us"}, %{name: "open", type: "bool"}]}
+
+    bundle =
+      PKI.build_bundle(ctx.ca, streams: [%{name: "door", fingerprint: "fp-door", schema: schema}])
+
+    url = "https://example.test/.well-known/soot/contract"
+    FakeHTTP.stub(ctx.http, :get, url, {200, [], bundle.manifest_json})
+
+    for {path, body} <- bundle.assets do
+      FakeHTTP.stub(ctx.http, :get, "#{url}/#{bundle.fingerprint}/#{path}", {200, [], body})
+    end
+
+    FakeHTTP.stub(ctx.http, :post, "https://example.test/ingest/door", {204, [], ""})
+
+    # The pipeline knows the stream from a bundle cached before a
+    # factory reset of the identity, so it has something to upload.
+    {:ok, parsed} = Contract.Bundle.parse_manifest(bundle.manifest_json)
+
+    cached =
+      Enum.reduce(bundle.assets, parsed, fn {path, body}, acc ->
+        Contract.Bundle.attach_asset(acc, path, body)
+      end)
+
+    :ok = SootDeviceProtocol.Storage.put(ctx.storage, :contract_bundle, cached)
+
+    test = self()
+    n = System.unique_integer([:positive])
+    names = Map.new(~w(enrollment refresh pipeline)a, &{&1, :"wait_#{&1}_#{n}"})
+    http = [http_client: FakeHTTP, http_opts: [agent: ctx.http]]
+
+    {:ok, sup} =
+      SootDeviceProtocol.Supervisor.start_link(
+        name: nil,
+        storage: ctx.storage,
+        enrollment:
+          [
+            enroll_url: @enroll_url,
+            enrollment_token: "TOKEN",
+            bootstrap_cert: ctx.bootstrap.cert_pem,
+            bootstrap_key: ctx.bootstrap.key_pem,
+            auto_enroll: false,
+            name: names.enrollment
+          ] ++ http,
+        contract_refresh:
+          [
+            url: url,
+            trust_pems: [ctx.ca.cert_pem],
+            auto_refresh: false,
+            on_change: fn bundle -> send(test, {:on_change, bundle.fingerprint}) end,
+            name: names.refresh
+          ] ++ http,
+        telemetry:
+          [
+            base_url: "https://example.test",
+            auto_flush?: false,
+            streams: [{"door", %{mode: :immediate}}],
+            name: names.pipeline
+          ] ++ http
+      )
+
+    assert {:error, :not_enrolled} = Contract.Refresh.refresh(names.refresh)
+    assert {:ok, 1} = Telemetry.Pipeline.report(names.pipeline, "door", %{open: true})
+    assert %{"door" => {:retry, :not_enrolled}} = Telemetry.Pipeline.flush(names.pipeline)
+    assert [] = FakeHTTP.requests(ctx.http)
+
+    assert {:ok, :enrolled} = Enrollment.ensure_enrolled(names.enrollment)
+    fingerprint = bundle.fingerprint
+    assert_receive {:on_change, ^fingerprint}, 2_000
+
+    {:ok, identity} = Enrollment.read_identity(ctx.storage)
+    assert [_ | _] = gets = Enum.filter(FakeHTTP.requests(ctx.http), &(&1.method == :get))
+    assert Enum.all?(gets, &(&1.opts[:cert_pem] == identity.cert_pem))
+
+    assert %{"door" => {:ok, 1, 1}} = Telemetry.Pipeline.flush(names.pipeline)
+    assert [post] = Enum.filter(FakeHTTP.requests(ctx.http), &(&1.url =~ "/ingest/door"))
+    assert post.opts[:cert_pem] == identity.cert_pem
 
     Supervisor.stop(sup)
   end
@@ -242,8 +325,14 @@ defmodule SootDeviceProtocol.SupervisorTest do
           ] ++ http,
         mqtt: [transport: TestTransport, transport_opts: [], name: names.mqtt],
         contract_refresh:
-          [url: url, trust_pems: [ctx.ca.cert_pem], auto_refresh: false, name: names.refresh] ++
-            http,
+          [
+            url: url,
+            trust_pems: [ctx.ca.cert_pem],
+            auto_refresh: false,
+            # this contract endpoint is open, so a bundle can arrive first
+            require_identity: false,
+            name: names.refresh
+          ] ++ http,
         shadow: [name: names.shadow],
         commands: [
           name: names.commands,
