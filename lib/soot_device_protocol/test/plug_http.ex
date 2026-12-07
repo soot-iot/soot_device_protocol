@@ -31,9 +31,16 @@ defmodule SootDeviceProtocol.Test.PlugHTTP do
       end)
       |> plug.call(plug.init(plug_opts))
 
-    # Plug.Test delivers the response to the calling process's mailbox;
-    # take it out again so a GenServer caller is not left with strays.
-    {status, resp_headers, resp_body} = Plug.Test.sent_resp(conn)
+    # Plug.Test delivers the response, and a `:sent` notice, to the
+    # calling process's mailbox. Take both out again so a GenServer
+    # caller is not left with stray messages.
+    {Plug.Adapters.Test.Conn, %{ref: ref}} = conn.adapter
+
+    receive do
+      {^ref, {_status, _headers, _body}} -> :ok
+    after
+      0 -> :ok
+    end
 
     receive do
       {:plug_conn, :sent} -> :ok
@@ -41,6 +48,6 @@ defmodule SootDeviceProtocol.Test.PlugHTTP do
       0 -> :ok
     end
 
-    {:ok, {status, resp_headers, resp_body}}
+    {:ok, {conn.status, conn.resp_headers, conn.resp_body || ""}}
   end
 end

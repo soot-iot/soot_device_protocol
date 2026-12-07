@@ -162,6 +162,8 @@ defmodule SootDeviceProtocol.Contract.Refresh do
     {:noreply, reschedule(state, result)}
   end
 
+  def handle_info(_other, state), do: {:noreply, state}
+
   # ─── refresh flow ───────────────────────────────────────────────────
 
   defp do_refresh(%State{} = state) do
