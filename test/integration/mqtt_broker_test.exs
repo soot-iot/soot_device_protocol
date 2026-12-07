@@ -21,9 +21,10 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
   @moduletag timeout: 120_000
 
   @image System.get_env("MOSQUITTO_IMAGE", "eclipse-mosquitto:2.0")
-  @serial "ACME-EU-WIDGET-0001-000001"
-  @shadow "tenants/acme/devices/#{@serial}/shadow"
-  @cmd "tenants/acme/devices/#{@serial}/cmd/ping"
+  @tenant "0b1e7c5e-0000-4000-8000-00000000aaaa"
+  @device "0b1e7c5e-0000-4000-8000-00000000dddd"
+  @shadow "tenants/#{@tenant}/devices/#{@device}/shadow"
+  @cmd "tenants/#{@tenant}/devices/#{@device}/cmd/ping"
 
   setup_all do
     ca = PKI.build_ca("/CN=MQTT Test CA")
@@ -72,17 +73,8 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
 
   setup ctx do
     {:ok, storage} = Storage.Memory.open()
-    enroll(storage, ctx.ca, @serial)
+    PKI.enroll(storage, ctx.ca, @tenant, @device)
     %{storage: storage}
-  end
-
-  defp enroll(storage, ca, serial) do
-    identity = PKI.issue(ca, "/CN=#{serial}")
-    :ok = Storage.put(storage, :operational_cert_pem, identity.cert_pem)
-    :ok = Storage.put(storage, :operational_key_pem, identity.key_pem)
-    :ok = Storage.put(storage, :operational_chain_pem, ca.cert_pem)
-    :ok = Storage.put(storage, :device_id, serial)
-    identity
   end
 
   defp transport_opts(ctx, extra \\ []) do
@@ -108,7 +100,7 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
   # A second connection standing in for the backend.
   defp backend(ctx) do
     {:ok, storage} = Storage.Memory.open()
-    enroll(storage, ctx.ca, "backend-#{System.unique_integer([:positive])}")
+    PKI.enroll(storage, ctx.ca, @tenant, PKI.uuid())
     start_client(%{ctx | storage: storage})
   end
 
@@ -160,7 +152,7 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
       client = start_client(%{ctx | storage: storage})
       refute MQTT.Client.connected?(client)
 
-      enroll(storage, ctx.ca, "late-device")
+      PKI.enroll(storage, ctx.ca, @tenant, PKI.uuid())
       await(fn -> MQTT.Client.connected?(client) end)
     end
 
@@ -188,7 +180,7 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
       before = :sys.get_state(client).transport
       assert :connected = MQTT.Client.watch(client)
 
-      renewed = enroll(ctx.storage, ctx.ca, @serial)
+      renewed = PKI.enroll(ctx.storage, ctx.ca, @tenant, @device)
 
       assert_receive {:soot_mqtt, ^client, :disconnected}, 5_000
       assert_receive {:soot_mqtt, ^client, :connected}, 5_000
@@ -205,6 +197,21 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
     setup ctx do
       me = self()
 
+      # The topics come from the contract bundle; here it is already
+      # cached, as on a device that has fetched it before.
+      fixture =
+        PKI.build_bundle(ctx.ca,
+          shadow: true,
+          commands: [%{name: "ping", payload_format: "opaque", reply: true}]
+        )
+
+      :ok =
+        Storage.put(
+          ctx.storage,
+          :contract_bundle,
+          SootDeviceProtocol.Contract.Bundle.from_manifest(fixture.manifest, fixture.assets)
+        )
+
       start_supervised!(
         {SootDeviceProtocol.Supervisor,
          name: nil,
@@ -218,9 +225,6 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
          ],
          shadow: [
            name: :broker_test_shadow,
-           base_topic: @shadow,
-           mqtt_client: :broker_test_mqtt,
-           retain: true,
            handlers: %{
              "led" => fn value, _meta ->
                send(me, {:led, value})
@@ -230,16 +234,7 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
          ],
          commands: [
            name: :broker_test_commands,
-           mqtt_client: :broker_test_mqtt,
-           commands: [
-             %{
-               name: "ping",
-               topic: @cmd,
-               payload_format: :binary,
-               qos: 1,
-               handler: fn payload, _meta -> {:reply, "pong:" <> payload} end
-             }
-           ]
+           handlers: %{"ping" => fn payload, _meta -> {:reply, "pong:" <> payload} end}
          ]}
       )
 
@@ -247,7 +242,9 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
     end
 
     test "shadow and commands work, and survive the broker going away", ctx do
-      assert {:ok, %{device_id: @serial}} = Enrollment.read_identity(ctx.storage)
+      assert {:ok, %{device_id: @device, tenant_id: @tenant}} =
+               Enrollment.read_identity(ctx.storage)
+
       assert MQTT.Client.connected?(:broker_test_mqtt)
       me = self()
 
@@ -257,7 +254,7 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
       :ok =
         MQTT.Client.subscribe(backend, @shadow <> "/reported", 1, &send(me, {:reported, &1}))
 
-      :ok = MQTT.Client.subscribe(backend, "replies/#", 1, &send(me, {:reply, &1.payload}))
+      :ok = MQTT.Client.subscribe(backend, @cmd <> "/reply/+", 1, &send(me, {:reply, &1.payload}))
 
       :ok = MQTT.Client.publish(backend, @shadow <> "/desired", ~s({"led":"on"}), qos: 1)
       assert_receive {:led, "on"}, 5_000
@@ -267,7 +264,7 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
       :ok =
         MQTT.Client.publish(backend, @cmd, "1",
           qos: 1,
-          response_topic: "replies/1",
+          response_topic: @cmd <> "/reply/1",
           correlation_data: "c1"
         )
 
@@ -298,7 +295,7 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
       :ok =
         MQTT.Client.publish(backend, @cmd, "2",
           qos: 1,
-          response_topic: "replies/2",
+          response_topic: @cmd <> "/reply/2",
           correlation_data: "c2"
         )
 

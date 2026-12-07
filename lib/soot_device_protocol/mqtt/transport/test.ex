@@ -12,15 +12,20 @@ defmodule SootDeviceProtocol.MQTT.Transport.Test do
 
   alias SootDeviceProtocol.MQTT.Message
 
-  defstruct [:agent, :owner]
+  defstruct [:agent, :owner, :opts]
 
-  @type t :: %__MODULE__{agent: pid(), owner: pid()}
+  @type t :: %__MODULE__{agent: pid(), owner: pid(), opts: keyword()}
 
   @doc """
   Options: `:connect` — a zero-arity function called on every connect
   attempt; returning `{:error, reason}` makes the attempt fail.
   `:notify` — a pid sent `{:test_transport_connected, transport}` on
   every successful connect.
+  `:refuse` — topic filters the broker's ACL denies: subscribing to one
+  returns `{:error, {:subscribe_refused, 0x87}}`, as a real broker's
+  SUBACK does.
+  `:stale?` — a zero-arity function answering `stale?/1` (default:
+  never stale).
   """
   @impl true
   def connect(opts, owner) when is_pid(owner) do
@@ -36,7 +41,7 @@ defmodule SootDeviceProtocol.MQTT.Transport.Test do
         %{published: [], subscribed: MapSet.new(), unsubscribed: []}
       end)
 
-    transport = %__MODULE__{agent: agent, owner: owner}
+    transport = %__MODULE__{agent: agent, owner: owner, opts: opts}
     if pid = Keyword.get(opts, :notify), do: send(pid, {:test_transport_connected, transport})
     {:ok, transport}
   end
@@ -51,13 +56,20 @@ defmodule SootDeviceProtocol.MQTT.Transport.Test do
   end
 
   @impl true
-  def subscribe(%__MODULE__{agent: agent}, filter, _qos) do
-    Agent.update(agent, fn state ->
-      %{state | subscribed: MapSet.put(state.subscribed, filter)}
-    end)
+  def subscribe(%__MODULE__{agent: agent, opts: opts}, filter, _qos) do
+    if filter in Keyword.get(opts || [], :refuse, []) do
+      {:error, {:subscribe_refused, 0x87}}
+    else
+      Agent.update(agent, fn state ->
+        %{state | subscribed: MapSet.put(state.subscribed, filter)}
+      end)
 
-    :ok
+      :ok
+    end
   end
+
+  @impl true
+  def stale?(%__MODULE__{opts: opts}), do: Keyword.get(opts || [], :stale?, fn -> false end).()
 
   @impl true
   def unsubscribe(%__MODULE__{agent: agent}, filter) do

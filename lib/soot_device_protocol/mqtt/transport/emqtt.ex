@@ -7,48 +7,84 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   application's deps. Without it `connect/2` returns
   `{:error, :emqtt_not_available}`.
 
+  ## Who the device connects as
+
+  The MQTT client id is the device id and the username the tenant id,
+  the lower-case UUIDs enrollment stored
+  (`SootDeviceProtocol.Identity`). They are not options: the broker
+  accepts the pair only when it matches the operational certificate
+  the connection presents, and the backend's ACLs are written in terms
+  of them. A device without a tenant id (see
+  `SootDeviceProtocol.Enrollment`) gets `{:error, :no_tenant_id}`.
+
+  ## Where it connects
+
+  `:host`, `:port` and `:tls` are taken, each on its own, from the
+  options when given and otherwise from `broker.json` of the contract
+  bundle cached in `:storage`
+  (`SootDeviceProtocol.Contract.Bundle.broker/1`). With no host from
+  either, `connect/2` returns `{:error, :no_broker}`; the client keeps
+  retrying and connects once a bundle that names the broker has been
+  fetched.
+
   ## Options
 
       [
-        host: "broker.example.com",
-        port: 8883,
         trust_pems: [File.read!("/etc/soot/trust.pem")],
         storage: storage
       ]
 
-    * `:host` (required) — broker host name or IP address.
-    * `:port` — default `8883` (`1883` with `tls: false`).
-    * `:trust_pems` — CA certificates the broker's chain must lead to.
-      Required for TLS.
     * `:storage` — the `SootDeviceProtocol.Storage` binding enrollment
-      writes the operational identity to. The certificate and key are
-      read from it on every connect and handed to `:ssl` in memory (as
-      DER); nothing is written to disk. Before the device is enrolled
-      `connect/2` returns `{:error, :not_enrolled}`.
+      writes the operational identity to, and the contract refresher
+      the bundle. The certificate and key are read from it on every
+      connect and handed to `:ssl` in memory (as DER); nothing is
+      written to disk. Before the device is enrolled `connect/2`
+      returns `{:error, :not_enrolled}`.
       `SootDeviceProtocol.Supervisor` fills this in.
+    * `:host` — broker host name or IP address, instead of the
+      bundle's.
+    * `:port` — instead of the bundle's. Default `8883` (`1883`
+      without TLS).
+    * `:tls` — `false` connects without TLS and without a client
+      certificate (client id and username are still sent). Only for a
+      broker on a trusted local link. Default: the bundle's value, or
+      `true`.
+    * `:trust_pems` — CA certificates the broker's chain must lead to.
+      The anchors learned from verified contract bundles
+      (`SootDeviceProtocol.Trust`) are added. Required for TLS unless
+      there are learned ones.
     * `:cert_pem` / `:key_pem` — a fixed client identity, instead of the
-      one in `:storage`.
-    * `:client_id` — MQTT client id. Defaults to the enrolled device id.
-    * `:tls` — `false` connects without TLS (and without a client
-      certificate). Only for a broker on a trusted local link.
+      one in `:storage`. Device id and tenant id are read from the
+      certificate.
     * `:keepalive` — seconds, default 60.
     * `:connect_timeout` — seconds, default 10.
     * `:emqtt` — keyword of further `:emqtt.start_link/1` options,
-      merged last. `ssl_opts` given here are merged over the generated
-      ones, except those that decide what is verified (`:verify`,
-      `:verify_fun`, `:server_name_indication`,
+      merged last, except `:clientid` and `:username` when the device
+      has an identity. `ssl_opts` given here are merged over the
+      generated ones, except those that decide what is verified
+      (`:verify`, `:verify_fun`, `:server_name_indication`,
       `:customize_hostname_check`), which are ignored.
 
   The broker is verified as described in `SootDeviceProtocol.TLS`: chain
   and host name, with no way to switch it off short of `tls: false`.
 
-  ## Renewed certificates
+  ## Renewed certificates, moved brokers
 
-  The identity is read at connect time, so a reconnect always presents
-  the certificate currently in storage. `stale?/1` reports whether the
-  stored certificate differs from the one the live connection was made
-  with; `SootDeviceProtocol.MQTT.Client` polls it and reconnects when it
-  does.
+  Identity and broker address are read at connect time, so a reconnect
+  always presents the certificate currently in storage and goes to the
+  broker the current bundle names. `stale?/1` reports whether either
+  differs from what the live connection was made with;
+  `SootDeviceProtocol.MQTT.Client` polls it (and checks when told a new
+  bundle has arrived) and reconnects when it does.
+
+  ## What the broker refuses
+
+  A broker answers a subscription its ACL denies with a failure reason
+  code in the SUBACK. `subscribe/3` returns that as
+  `{:error, {:subscribe_refused, code}}`. A QoS 1 or 2 publish it does
+  not take (`0x87`, not authorized, for a topic the ACL denies) is
+  `{:error, {:publish_refused, code}}`. A refused QoS 0 publish is
+  dropped by the broker without a word.
   """
 
   @behaviour SootDeviceProtocol.MQTT.Transport
@@ -57,18 +93,25 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   # `connect/2` returns `{:error, :emqtt_not_available}`).
   @compile {:no_warn_undefined, :emqtt}
 
-  alias SootDeviceProtocol.{Enrollment, TLS}
+  alias SootDeviceProtocol.Contract.Bundle
+  alias SootDeviceProtocol.{Enrollment, Identity, Storage, TLS, Trust}
   alias SootDeviceProtocol.MQTT.Message
 
-  defstruct [:pid, :storage, :identity]
+  defstruct [:pid, :storage, :identity, :endpoint, :opts]
 
-  @type t :: %__MODULE__{pid: pid(), storage: term(), identity: binary() | nil}
+  @type t :: %__MODULE__{
+          pid: pid(),
+          storage: term(),
+          identity: binary() | nil,
+          endpoint: map() | nil,
+          opts: keyword()
+        }
 
   @impl true
   def connect(opts, owner) when is_pid(owner) do
     if Code.ensure_loaded?(:emqtt) do
       with {:ok, emqtt_opts, identity} <- emqtt_options(opts) do
-        do_connect(emqtt_opts, owner, Keyword.get(opts, :storage), identity)
+        do_connect(emqtt_opts, owner, opts, identity)
       end
     else
       {:error, :emqtt_not_available}
@@ -81,17 +124,17 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   """
   @spec emqtt_options(keyword()) :: {:ok, keyword(), binary() | nil} | {:error, term()}
   def emqtt_options(opts) do
-    with {:ok, host} <- fetch_host(opts),
-         {:ok, identity} <- identity(opts),
-         {:ok, tls} <- tls_options(host, identity, opts) do
+    with {:ok, identity} <- identity(opts),
+         {:ok, endpoint} <- endpoint(opts),
+         {:ok, tls} <- tls_options(endpoint, identity, opts) do
       {extra, opts} = Keyword.pop(opts, :emqtt, [])
       {extra_ssl, extra} = Keyword.pop(extra, :ssl_opts, [])
-      tls? = Keyword.get(opts, :tls, true)
+      ids = ids(identity)
 
       base =
         [
-          host: to_charlist(host),
-          port: Keyword.get(opts, :port, if(tls?, do: 8883, else: 1883)),
+          host: to_charlist(endpoint.host),
+          port: endpoint.port,
           proto_ver: :v5,
           keepalive: Keyword.get(opts, :keepalive, 60),
           connect_timeout: Keyword.get(opts, :connect_timeout, 10),
@@ -99,10 +142,58 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
           # identity and restore subscriptions.
           reconnect: 0
         ] ++
-          client_id(opts, identity) ++
-          if(tls?, do: [ssl: true, ssl_opts: Keyword.merge(tls, tunable(extra_ssl))], else: [])
+          ids ++
+          if(endpoint.tls,
+            do: [ssl: true, ssl_opts: Keyword.merge(tls, tunable(extra_ssl))],
+            else: []
+          )
 
-      {:ok, Keyword.merge(base, extra), identity[:cert_pem] && TLS.fingerprint(identity.cert_pem)}
+      # Who the device is comes from enrollment, never from options.
+      extra = if ids == [], do: extra, else: Keyword.drop(extra, [:clientid, :username])
+
+      {:ok, Keyword.merge(base, extra), fingerprint(identity)}
+    end
+  end
+
+  @doc """
+  Where `opts` connect to: `:host`, `:port` and `:tls`, each from the
+  options or else from the cached bundle's `broker.json`.
+  """
+  @spec endpoint(keyword()) ::
+          {:ok, %{host: String.t(), port: pos_integer(), tls: boolean()}} | {:error, :no_broker}
+  def endpoint(opts) do
+    broker = bundle_broker(Keyword.get(opts, :storage)) || %{}
+
+    case host(Keyword.get(opts, :host)) || broker[:host] do
+      nil ->
+        {:error, :no_broker}
+
+      host ->
+        tls = tls?(Keyword.get(opts, :tls), broker)
+        {:ok, %{host: host, port: port(Keyword.get(opts, :port), broker, tls), tls: tls}}
+    end
+  end
+
+  defp tls?(nil, broker), do: Map.get(broker, :tls, true)
+  defp tls?(tls, _broker), do: tls != false
+
+  defp port(port, _broker, _tls) when is_integer(port), do: port
+
+  # The bundle's port belongs to the bundle's choice of TLS.
+  defp port(_port, %{port: port, tls: tls}, tls) when is_integer(port), do: port
+  defp port(_port, _broker, true), do: 8883
+  defp port(_port, _broker, false), do: 1883
+
+  defp host(host) when is_binary(host) and host != "", do: host
+  defp host(host) when is_list(host) and host != [], do: List.to_string(host)
+  defp host(_other), do: nil
+
+  defp bundle_broker(nil), do: nil
+
+  defp bundle_broker(storage) do
+    case Storage.get(storage, :contract_bundle) do
+      {:ok, %Bundle{} = bundle} -> Bundle.broker(bundle)
+      _ -> nil
     end
   end
 
@@ -112,57 +203,54 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
 
   defp tunable(ssl_opts), do: Keyword.drop(ssl_opts, @verification)
 
-  defp fetch_host(opts) do
-    case Keyword.get(opts, :host) do
-      host when is_binary(host) and host != "" -> {:ok, host}
-      host when is_list(host) and host != [] -> {:ok, List.to_string(host)}
-      _ -> {:error, :missing_mqtt_host}
-    end
-  end
-
   defp identity(opts) do
     cert_pem = Keyword.get(opts, :cert_pem)
     key_pem = Keyword.get(opts, :key_pem)
-    storage = Keyword.get(opts, :storage)
 
-    cond do
-      is_binary(cert_pem) and is_binary(key_pem) ->
-        {:ok, %{cert_pem: cert_pem, key_pem: key_pem, device_id: nil}}
+    if is_binary(cert_pem) and is_binary(key_pem),
+      do: fixed_identity(cert_pem, key_pem),
+      else: stored_identity(Keyword.get(opts, :storage))
+  end
 
-      Keyword.get(opts, :tls, true) == false or is_nil(storage) ->
-        {:ok, %{}}
-
-      true ->
-        case Enrollment.read_identity(storage) do
-          {:ok, identity} -> {:ok, identity}
-          :error -> {:error, :not_enrolled}
-        end
+  defp fixed_identity(cert_pem, key_pem) do
+    case Identity.from_certificate(cert_pem) do
+      {:ok, ids} -> {:ok, Map.merge(ids, %{cert_pem: cert_pem, key_pem: key_pem})}
+      :error -> {:error, :certificate_without_identity}
     end
   end
 
-  defp tls_options(host, identity, opts) do
-    if Keyword.get(opts, :tls, true) do
-      {:ok,
-       TLS.client_opts(host,
-         cert_pem: identity[:cert_pem],
-         key_pem: identity[:key_pem],
-         trust_pems: Keyword.get(opts, :trust_pems, [])
-       )}
-    else
-      {:ok, []}
+  defp stored_identity(nil), do: {:ok, %{}}
+
+  defp stored_identity(storage) do
+    case Enrollment.read_identity(storage) do
+      {:ok, %{tenant_id: nil}} -> {:error, :no_tenant_id}
+      {:ok, identity} -> {:ok, identity}
+      :error -> {:error, :not_enrolled}
     end
+  end
+
+  defp ids(%{device_id: device_id, tenant_id: tenant_id}),
+    do: [clientid: device_id, username: tenant_id]
+
+  defp ids(_anonymous), do: []
+
+  defp fingerprint(%{cert_pem: cert_pem}), do: TLS.fingerprint(cert_pem)
+  defp fingerprint(_anonymous), do: nil
+
+  defp tls_options(%{tls: false}, _identity, _opts), do: {:ok, []}
+
+  defp tls_options(%{host: host}, identity, opts) do
+    {:ok,
+     TLS.client_opts(host,
+       cert_pem: identity[:cert_pem],
+       key_pem: identity[:key_pem],
+       trust_pems: Trust.pems(Keyword.get(opts, :storage), Keyword.get(opts, :trust_pems, []))
+     )}
   rescue
     error in ArgumentError -> {:error, {:tls_options, Exception.message(error)}}
   end
 
-  defp client_id(opts, identity) do
-    case Keyword.get(opts, :client_id) || identity[:device_id] do
-      nil -> []
-      id -> [clientid: id]
-    end
-  end
-
-  defp do_connect(emqtt_opts, owner, storage, identity) do
+  defp do_connect(emqtt_opts, owner, opts, identity) do
     handler = %{
       publish: fn props -> send(owner, {:soot_mqtt_msg, from_emqtt(props)}) end,
       # Runs in the emqtt process, whenever it terminates (including
@@ -176,18 +264,43 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
     # `{:EXIT, pid, reason}`.
     with {:ok, pid} <- :emqtt.start_link(Keyword.put(emqtt_opts, :msg_handler, handler)),
          {:ok, _props} <- safe(fn -> :emqtt.connect(pid) end) do
-      {:ok, %__MODULE__{pid: pid, storage: storage, identity: identity}}
+      {:ok,
+       %__MODULE__{
+         pid: pid,
+         storage: Keyword.get(opts, :storage),
+         identity: identity,
+         endpoint: endpoint!(opts),
+         opts: opts
+       }}
     end
+  end
+
+  defp endpoint!(opts) do
+    {:ok, endpoint} = endpoint(opts)
+    endpoint
   end
 
   @impl true
   def stale?(%__MODULE__{storage: nil}), do: false
-  def stale?(%__MODULE__{identity: nil}), do: false
 
-  def stale?(%__MODULE__{storage: storage, identity: identity}) do
+  def stale?(%__MODULE__{} = transport),
+    do: identity_changed?(transport) or endpoint_changed?(transport)
+
+  defp identity_changed?(%__MODULE__{identity: nil}), do: false
+
+  defp identity_changed?(%__MODULE__{storage: storage, identity: identity}) do
     case Enrollment.read_identity(storage) do
       {:ok, %{cert_pem: cert_pem}} -> TLS.fingerprint(cert_pem) != identity
       :error -> false
+    end
+  end
+
+  # A new bundle may name another broker. One that names none leaves
+  # the connection alone.
+  defp endpoint_changed?(%__MODULE__{endpoint: endpoint, opts: opts}) do
+    case endpoint(opts) do
+      {:ok, current} -> current != endpoint
+      {:error, _} -> false
     end
   end
 
@@ -206,8 +319,14 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   @impl true
   def subscribe(%__MODULE__{pid: pid}, filter, qos) do
     case safe(fn -> :emqtt.subscribe(pid, %{}, [{filter, [{:qos, qos}]}]) end) do
-      {:ok, _props, _reasons} -> :ok
-      {:error, _} = err -> err
+      {:ok, _props, reasons} ->
+        case Enum.find(List.wrap(reasons), &(is_integer(&1) and &1 >= 0x80)) do
+          nil -> :ok
+          code -> {:error, {:subscribe_refused, code}}
+        end
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -267,6 +386,12 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   end
 
   defp normalise(:ok), do: :ok
+
+  # The broker's answer to a QoS 1/2 publish. 0x80 and above mean it
+  # did not take the message (0x87: its ACL denies the topic).
+  defp normalise({:ok, %{reason_code: code}}) when is_integer(code) and code >= 0x80,
+    do: {:error, {:publish_refused, code}}
+
   defp normalise({:ok, _}), do: :ok
   defp normalise({:error, _} = err), do: err
 end

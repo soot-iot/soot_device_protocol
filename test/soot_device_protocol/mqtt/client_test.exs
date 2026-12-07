@@ -89,6 +89,108 @@ defmodule SootDeviceProtocol.MQTT.ClientTest do
     end
   end
 
+  describe "refresh/1" do
+    test "connects now when there is no connection" do
+      test = self()
+      {:ok, gate} = Agent.start_link(fn -> {:error, :no_broker} end)
+
+      client =
+        start_supervised!(
+          {
+            Client,
+            # would not retry on its own within the test
+            transport: TestTransport,
+            transport_opts: [notify: test, connect: fn -> Agent.get(gate, & &1) end],
+            initial_backoff_ms: 60_000,
+            max_backoff_ms: 60_000,
+            name: nil
+          },
+          id: :waiting
+        )
+
+      refute Client.connected?(client)
+
+      Agent.update(gate, fn _ -> :ok end)
+      :ok = Client.refresh(client)
+      assert_receive {:test_transport_connected, _}
+      assert Client.connected?(client)
+    end
+
+    test "replaces a connection the transport calls stale, and only then" do
+      test = self()
+      {:ok, stale} = Agent.start_link(fn -> false end)
+
+      client =
+        start_supervised!(
+          {Client,
+           transport: TestTransport,
+           transport_opts: [notify: test, stale?: fn -> Agent.get(stale, & &1) end],
+           stale_check_ms: nil,
+           name: nil},
+          id: :stale
+        )
+
+      assert_receive {:test_transport_connected, first}
+      :ok = Client.subscribe(client, "kept", 1, fn _ -> :ok end)
+
+      :ok = Client.refresh(client)
+      assert Client.connected?(client)
+      refute_received {:test_transport_connected, _}
+
+      Agent.update(stale, fn _ -> true end)
+      :ok = Client.refresh(client)
+      assert_receive {:test_transport_connected, second}
+      assert second.agent != first.agent
+      assert TestTransport.subscriptions(second) == MapSet.new(["kept"])
+    end
+  end
+
+  describe "a subscription the broker refuses" do
+    setup do
+      client =
+        start_supervised!(
+          {Client,
+           transport: TestTransport,
+           transport_opts: [notify: self(), refuse: ["tenants/other/#"]],
+           initial_backoff_ms: 1,
+           max_backoff_ms: 5,
+           name: nil},
+          id: :refusing
+        )
+
+      assert_receive {:test_transport_connected, transport}
+      %{client: client, transport: transport}
+    end
+
+    test "is an error, and is not recorded", %{client: client, transport: transport} do
+      assert {:error, {:subscribe_refused, 0x87}} =
+               Client.subscribe(client, "tenants/other/#", 1, fn _ -> :ok end)
+
+      assert :sys.get_state(client).subscriptions == []
+      assert TestTransport.subscriptions(transport) == MapSet.new()
+    end
+
+    test "while restoring subscriptions it does not cost the connection", %{client: client} do
+      # recorded while the broker still allowed it
+      :sys.replace_state(client, fn state ->
+        %{
+          state
+          | subscriptions: [{"tenants/other/#", 1, fn _ -> :ok end}, {"mine", 1, fn _ -> :ok end}]
+        }
+      end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert :ok = Client.reconnect(client)
+        end)
+
+      assert_receive {:test_transport_connected, transport}
+      assert Client.connected?(client)
+      assert TestTransport.subscriptions(transport) == MapSet.new(["mine"])
+      assert log =~ "refused the subscription to tenants/other/#"
+    end
+  end
+
   test "publish/4 forwards through the transport", %{client: client, transport: transport} do
     Client.publish(client, "tenants/acme/devices/d1/reported", "hello", qos: 1)
 

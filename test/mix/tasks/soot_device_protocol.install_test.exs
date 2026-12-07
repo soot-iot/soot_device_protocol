@@ -47,7 +47,7 @@ defmodule Mix.Tasks.SootDeviceProtocol.InstallTest do
       assert diff =~ "def protocol_opts"
       assert diff =~ "fetch!(:enroll_url)"
       assert diff =~ "fetch!(:contract_url)"
-      assert diff =~ "fetch!(:serial)"
+      refute diff =~ "subject:"
       assert diff =~ "SootDeviceProtocol.Storage.Local"
       assert diff =~ "SootDeviceProtocol.Storage.Memory"
     end
@@ -81,13 +81,13 @@ defmodule Mix.Tasks.SootDeviceProtocol.InstallTest do
         contract_url: "https://soot.test/.well-known/soot/contract",
         enroll_url: "https://soot.test/enroll",
         ingest_url: "https://soot.test",
-        serial: "DEV-1",
         enrollment_token: "tok",
         bootstrap_cert_path: Path.join(tmp_dir, "missing.pem"),
         bootstrap_key_path: Path.join(tmp_dir, "missing.key"),
         trust_pem_path: trust,
+        mqtt: false,
         mqtt_host: nil,
-        mqtt_port: 8883,
+        mqtt_port: nil,
         operational_storage: :memory,
         persistence_dir: tmp_dir
       ]
@@ -133,22 +133,57 @@ defmodule Mix.Tasks.SootDeviceProtocol.InstallTest do
                ctx.module.mobius_opts()[:metrics]
     end
 
-    test "MQTT is started once a broker host is configured", ctx do
+    test "MQTT, once enabled, takes the broker from the contract bundle", ctx do
+      Application.put_env(:sdp_install_test, :mqtt, true)
+      children = SootDeviceProtocol.Supervisor.children(ctx.module.protocol_opts())
+
+      assert {SootDeviceProtocol.MQTT.Client, mqtt} =
+               List.keyfind(children, SootDeviceProtocol.MQTT.Client, 0)
+
+      assert Enum.sort(Keyword.keys(mqtt[:transport_opts])) == [:storage, :trust_pems]
+      assert mqtt[:transport_opts][:trust_pems] == [ctx.ca.cert_pem]
+      assert {_, _} = mqtt[:transport_opts][:storage]
+    end
+
+    test "a configured broker host and port override the bundle's", ctx do
       Application.put_env(:sdp_install_test, :mqtt_host, "mqtt.soot.test")
+      # as it comes from the environment
+      Application.put_env(:sdp_install_test, :mqtt_port, "8884")
       children = SootDeviceProtocol.Supervisor.children(ctx.module.protocol_opts())
 
       assert {SootDeviceProtocol.MQTT.Client, mqtt} =
                List.keyfind(children, SootDeviceProtocol.MQTT.Client, 0)
 
       assert mqtt[:transport_opts][:host] == "mqtt.soot.test"
-      assert mqtt[:transport_opts][:port] == 8883
-      assert mqtt[:transport_opts][:trust_pems] == [ctx.ca.cert_pem]
-      assert {_, _} = mqtt[:transport_opts][:storage]
+      assert mqtt[:transport_opts][:port] == 8884
+    end
+
+    test "the commented shadow / commands / actions example is accepted as written", ctx do
+      Application.put_env(:sdp_install_test, :mqtt, true)
+
+      opts =
+        ctx.module.protocol_opts(
+          shadow: [handlers: %{"led" => fn _value, _meta -> :ok end}],
+          commands: [handlers: %{"reboot" => fn _payload, _meta -> :ok end}],
+          actions: []
+        )
+
+      children = SootDeviceProtocol.Supervisor.children(opts)
+
+      for module <- [
+            SootDeviceProtocol.Shadow.Sync,
+            SootDeviceProtocol.Commands.Dispatcher,
+            SootDeviceProtocol.Actions
+          ] do
+        assert {^module, child} = List.keyfind(children, module, 0)
+        assert child[:mqtt_client] == SootDeviceProtocol.MQTT.Client
+        assert {_, _} = child[:storage]
+      end
     end
   end
 
   describe "config seed" do
-    test "seeds :contract_url, :enroll_url, :serial, cert paths, storage, persistence_dir" do
+    test "seeds :contract_url, :enroll_url, cert paths, storage, persistence_dir" do
       result =
         test_project(files: %{})
         |> Igniter.compose_task("soot_device_protocol.install", [])
@@ -156,7 +191,6 @@ defmodule Mix.Tasks.SootDeviceProtocol.InstallTest do
       diff = diff(result, only: "config/config.exs")
       assert diff =~ "contract_url:"
       assert diff =~ "enroll_url:"
-      assert diff =~ "serial:"
       assert diff =~ "bootstrap_cert_path:"
       assert diff =~ "bootstrap_key_path:"
       assert diff =~ "operational_storage:"
@@ -165,6 +199,7 @@ defmodule Mix.Tasks.SootDeviceProtocol.InstallTest do
       assert diff =~ "TEST_ENROLL_URL"
       assert diff =~ "trust_pem_path:"
       assert diff =~ "enrollment_token:"
+      assert diff =~ "mqtt:"
       assert diff =~ "mqtt_host:"
       assert diff =~ "mqtt_port:"
       assert diff =~ "ingest_url:"

@@ -1,12 +1,14 @@
 defmodule SootDeviceProtocol.SupervisorTest do
   use ExUnit.Case, async: true
 
-  alias SootDeviceProtocol.{Commands, Contract, Enrollment, MQTT, Shadow, Telemetry}
+  alias SootDeviceProtocol.{Actions, Commands, Contract, Enrollment, MQTT, Shadow, Telemetry}
   alias SootDeviceProtocol.MQTT.Transport.Test, as: TestTransport
   alias SootDeviceProtocol.Storage.Memory
   alias SootDeviceProtocol.Test.{FakeHTTP, PKI}
 
   @enroll_url "https://example.test/enroll"
+  @tenant "0b1e7c5e-0000-4000-8000-00000000aaaa"
+  @device "0b1e7c5e-0000-4000-8000-00000000dddd"
 
   setup do
     {:ok, http} = FakeHTTP.start_link()
@@ -14,13 +16,14 @@ defmodule SootDeviceProtocol.SupervisorTest do
 
     ca = PKI.build_ca("/CN=Sup CA")
     bootstrap = PKI.issue(ca, "/CN=bootstrap")
-    issued = PKI.issue(ca, "/CN=op")
+    issued = PKI.issue_device(ca, @tenant, @device)
 
     enroll_response =
       Jason.encode!(%{
         "certificate_pem" => issued.cert_pem,
         "chain_pem" => issued.cert_pem <> ca.cert_pem,
-        "device_id" => "device-sup",
+        "device_id" => @device,
+        "tenant_id" => @tenant,
         "state" => "operational"
       })
 
@@ -45,7 +48,6 @@ defmodule SootDeviceProtocol.SupervisorTest do
           bootstrap_cert: ctx.bootstrap.cert_pem,
           bootstrap_key: ctx.bootstrap.key_pem,
           trust_pems: [ctx.ca.cert_pem],
-          subject: "/CN=op",
           http_client: FakeHTTP,
           http_opts: [agent: ctx.http],
           auto_enroll: true,
@@ -87,7 +89,6 @@ defmodule SootDeviceProtocol.SupervisorTest do
           bootstrap_cert: ctx.bootstrap.cert_pem,
           bootstrap_key: ctx.bootstrap.key_pem,
           trust_pems: [ctx.ca.cert_pem],
-          subject: "/CN=op",
           http_client: FakeHTTP,
           http_opts: [agent: ctx.http],
           auto_enroll: false,
@@ -179,14 +180,16 @@ defmodule SootDeviceProtocol.SupervisorTest do
         enrollment: [enroll_url: @enroll_url],
         mqtt: [transport: TestTransport],
         shadow: :disabled,
-        commands: [commands: []],
+        commands: [handlers: %{}],
+        actions: [],
         telemetry: [base_url: "https://example.test"]
       )
 
     assert [
              {Enrollment, enrollment},
              {MQTT.Client, mqtt},
-             {Commands.Dispatcher, _},
+             {Commands.Dispatcher, commands},
+             {Actions, actions},
              {Telemetry.Pipeline, telemetry}
            ] =
              children
@@ -194,7 +197,112 @@ defmodule SootDeviceProtocol.SupervisorTest do
     assert enrollment[:storage] == ctx.storage
     assert telemetry[:storage] == ctx.storage
     refute Keyword.has_key?(mqtt, :storage)
+    assert mqtt[:transport_opts][:storage] == ctx.storage
     refute Keyword.has_key?(telemetry, :on_contract_refresh)
+
+    # the MQTT components find the client and storage without being told
+    assert commands[:mqtt_client] == MQTT.Client
+    assert commands[:storage] == ctx.storage
+    assert actions[:mqtt_client] == MQTT.Client
+  end
+
+  test "a new contract bundle reaches shadow, commands and actions, which resubscribe", ctx do
+    url = "https://example.test/.well-known/soot/contract"
+    http = [http_client: FakeHTTP, http_opts: [agent: ctx.http]]
+    n = System.unique_integer([:positive])
+
+    names =
+      Map.new(~w(enrollment mqtt refresh shadow commands actions)a, &{&1, :"sup_#{&1}_#{n}"})
+
+    test = self()
+
+    serve = fn opts ->
+      bundle = PKI.build_bundle(ctx.ca, opts)
+      FakeHTTP.stub(ctx.http, :get, url, {200, [], bundle.manifest_json})
+
+      for {path, body} <- bundle.assets do
+        FakeHTTP.stub(ctx.http, :get, "#{url}/#{bundle.fingerprint}/#{path}", {200, [], body})
+      end
+    end
+
+    serve.(commands: [%{name: "reboot"}], actions: [%{name: "claim", reply: true}], shadow: true)
+
+    {:ok, sup} =
+      SootDeviceProtocol.Supervisor.start_link(
+        name: nil,
+        storage: ctx.storage,
+        enrollment:
+          [
+            enroll_url: @enroll_url,
+            enrollment_token: "TOKEN",
+            bootstrap_cert: ctx.bootstrap.cert_pem,
+            bootstrap_key: ctx.bootstrap.key_pem,
+            auto_enroll: false,
+            name: names.enrollment
+          ] ++ http,
+        mqtt: [transport: TestTransport, transport_opts: [], name: names.mqtt],
+        contract_refresh:
+          [url: url, trust_pems: [ctx.ca.cert_pem], auto_refresh: false, name: names.refresh] ++
+            http,
+        shadow: [name: names.shadow],
+        commands: [
+          name: names.commands,
+          handlers: %{
+            "reboot" => fn _payload, _meta ->
+              send(test, :reboot)
+              :ok
+            end
+          }
+        ],
+        actions: [name: names.actions]
+      )
+
+    prefix = "tenants/#{@tenant}/devices/#{@device}"
+    subscriptions = fn -> TestTransport.subscriptions(:sys.get_state(names.mqtt).transport) end
+
+    settle = fn ->
+      Commands.Dispatcher.list(names.commands)
+      Shadow.Sync.current(names.shadow)
+      Actions.list(names.actions)
+    end
+
+    # A bundle before the device is enrolled: there is nothing to fill
+    # the topics with, and there are no default topics.
+    assert {:ok, :updated} = Contract.Refresh.refresh(names.refresh)
+    settle.()
+    assert subscriptions.() == MapSet.new()
+
+    # Enrollment tells the components.
+    assert {:ok, :enrolled} = Enrollment.ensure_enrolled(names.enrollment)
+    settle.()
+
+    assert subscriptions.() ==
+             MapSet.new([
+               prefix <> "/cmd/reboot",
+               prefix <> "/actions/claim/reply/+",
+               prefix <> "/shadow/desired",
+               prefix <> "/shadow/delta"
+             ])
+
+    # the bundle changes: the command moves, the action goes, the shadow stays
+    serve.(
+      commands: [%{name: "reboot", topic: "t/:tenant_id/d/:device_id/restart"}],
+      shadow: true
+    )
+
+    assert {:ok, :updated} = Contract.Refresh.refresh(names.refresh)
+    settle.()
+
+    assert subscriptions.() ==
+             MapSet.new([
+               "t/#{@tenant}/d/#{@device}/restart",
+               prefix <> "/shadow/desired",
+               prefix <> "/shadow/delta"
+             ])
+
+    assert Actions.list(names.actions) == []
+
+    Supervisor.stop(sup)
   end
 
   test "fails to start without :storage", _ctx do

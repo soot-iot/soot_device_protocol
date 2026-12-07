@@ -17,13 +17,15 @@ defmodule Mix.Tasks.SootDeviceProtocol.Install.Docs do
     tree: Mobius (the telemetry store) and `SootDeviceProtocol.Supervisor`.
     Generates a small `<App>.SootDeviceConfig` helper that builds both
     children's options from `Application` env, and seeds
-    `config/config.exs` with placeholder keys for the URLs, serial,
+    `config/config.exs` with placeholder keys for the URLs,
     bootstrap credentials, trust chain, MQTT broker, operational storage
     strategy, and persistence directory.
 
     Enrollment and contract refresh run as generated. MQTT starts once
-    `:mqtt_host` is set; shadow and commands are added to
-    `protocol_opts/1` next to it. Telemetry starts once the
+    `:mqtt` is true (or `:mqtt_host` is set) and connects, as the
+    enrolled device, to the broker the contract bundle names; shadow,
+    commands and actions are added to `protocol_opts/1` next to it and
+    take their topics from the bundle. Telemetry starts once the
     `:telemetry_streams` config key lists streams.
 
     The result is a project that boots a Soot device runtime as soon as
@@ -117,21 +119,19 @@ if Code.ensure_loaded?(Igniter) do
               enrollment_token: fetch!(:enrollment_token),
               bootstrap_cert: read_optional_file(fetch!(:bootstrap_cert_path)),
               bootstrap_key: read_optional_file(fetch!(:bootstrap_key_path)),
-              trust_pems: trust,
-              subject: "/CN=" <> fetch!(:serial)
+              trust_pems: trust
             ],
             mqtt: mqtt_opts(trust),
             contract_refresh: [
               url: fetch!(:contract_url),
               trust_pems: trust
             ],
-            # With MQTT configured, add for example:
-            #   shadow: [
-            #     base_topic: "tenants/acme/devices/" <> fetch!(:serial) <> "/shadow",
-            #     mqtt_client: SootDeviceProtocol.MQTT.Client,
-            #     handlers: %{"led" => fn value, _meta -> MyApp.Led.set(value) end}
-            #   ],
-            #   commands: [mqtt_client: SootDeviceProtocol.MQTT.Client, commands: [...]],
+            # With MQTT enabled, add for example:
+            #   shadow: [handlers: %{"led" => fn value, _meta -> MyApp.Led.set(value) end}],
+            #   commands: [handlers: %{"reboot" => fn _payload, _meta -> :ok end}],
+            #   actions: [],
+            # Topics, payload formats and QoS come from the contract
+            # bundle; the handlers are matched to it by name.
             telemetry: telemetry_opts(trust)
           ]
           |> Keyword.merge(overrides)
@@ -176,13 +176,18 @@ if Code.ensure_loaded?(Igniter) do
           ]
         end
 
+        # The broker's address comes from the contract bundle
+        # (`broker.json`); `:mqtt_host` / `:mqtt_port` override it. The
+        # device connects with its enrolled certificate, its device id
+        # as client id and its tenant id as username.
         defp mqtt_opts(trust) do
-          case fetch!(:mqtt_host) do
-            nil ->
-              nil
+          host = fetch!(:mqtt_host)
 
-            host ->
-              [transport_opts: [host: host, port: fetch!(:mqtt_port), trust_pems: trust]]
+          if fetch!(:mqtt) or host do
+            port = fetch!(:mqtt_port)
+            port = if is_binary(port), do: String.to_integer(port), else: port
+            overrides = Enum.reject([host: host, port: port], &is_nil(elem(&1, 1)))
+            [transport_opts: [trust_pems: trust] ++ overrides]
           end
         end
 
@@ -255,14 +260,14 @@ if Code.ensure_loaded?(Igniter) do
       |> set_config(app_name, :trust_pem_path, """
       System.get_env("#{env_prefix}_TRUST_PEM", "priv/pki/trust_chain.pem")\
       """)
+      |> set_config(app_name, :mqtt, """
+      System.get_env("#{env_prefix}_MQTT", "false") == "true"\
+      """)
       |> set_config(app_name, :mqtt_host, """
       System.get_env("#{env_prefix}_MQTT_HOST")\
       """)
       |> set_config(app_name, :mqtt_port, """
-      String.to_integer(System.get_env("#{env_prefix}_MQTT_PORT", "8883"))\
-      """)
-      |> set_config(app_name, :serial, """
-      System.get_env("#{env_prefix}_SERIAL", "DEV-0000-000001")\
+      System.get_env("#{env_prefix}_MQTT_PORT")\
       """)
       |> set_config(app_name, :bootstrap_cert_path, """
       System.get_env("#{env_prefix}_BOOTSTRAP_CERT", "priv/pki/bootstrap.pem")\
@@ -319,10 +324,10 @@ if Code.ensure_loaded?(Igniter) do
         * `config/config.exs` seeded with placeholder
           `:#{app_name}, :contract_url` etc., env-overridable via
           `#{env_prefix}_CONTRACT_URL`, `#{env_prefix}_ENROLL_URL`,
-          `#{env_prefix}_INGEST_URL`, `#{env_prefix}_SERIAL`,
+          `#{env_prefix}_INGEST_URL`,
           `#{env_prefix}_ENROLLMENT_TOKEN`, `#{env_prefix}_BOOTSTRAP_CERT`,
           `#{env_prefix}_BOOTSTRAP_KEY`, `#{env_prefix}_TRUST_PEM`,
-          `#{env_prefix}_MQTT_HOST`, `#{env_prefix}_MQTT_PORT`,
+          `#{env_prefix}_MQTT`, `#{env_prefix}_MQTT_HOST`, `#{env_prefix}_MQTT_PORT`,
           `#{env_prefix}_PERSISTENCE_DIR`.
 
       Next steps:
@@ -338,9 +343,14 @@ if Code.ensure_loaded?(Igniter) do
            your Soot backend is serving from.
         3. Boot the app: the supervisor enrolls and fetches the
            contract.
-        4. MQTT: set `#{env_prefix}_MQTT_HOST`. The client connects with
-           the enrolled certificate. Add `shadow:` / `commands:` to
-           `protocol_opts/1` (there is a commented example).
+        4. MQTT: add `{:emqtt, "~> 1.16"}` to your deps and set
+           `#{env_prefix}_MQTT=true`. The client connects to the broker
+           the contract bundle names (`#{env_prefix}_MQTT_HOST` /
+           `_MQTT_PORT` override it) with the enrolled certificate, its
+           device id as client id and its tenant id as username. Add
+           `shadow:` / `commands:` / `actions:` to `protocol_opts/1`
+           (there is a commented example); their topics come from the
+           bundle.
         5. Telemetry: set `config :#{app_name}, telemetry_streams: [...]`
            (see `streams/0` in the helper). Mobius is started with the
            metrics they bind.

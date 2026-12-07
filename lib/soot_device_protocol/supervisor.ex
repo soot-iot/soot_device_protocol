@@ -7,16 +7,30 @@ defmodule SootDeviceProtocol.Supervisor do
       ├─ Contract.Refresh
       ├─ Shadow.Sync
       ├─ Commands.Dispatcher
+      ├─ Actions
       └─ Telemetry.Pipeline
 
   Storage is opened by the caller and passed in. Mobius, which the
   telemetry pipeline reads from, is also the caller's to start (before
   this supervisor) and is named through the pipeline's `:mobius` option.
 
-  When both the contract refresher and the telemetry pipeline are
-  configured they are wired to each other: a new contract bundle is
-  handed to the pipeline (`Telemetry.Pipeline.apply_contract/2`, after
-  any `:on_change` the caller supplied), and the pipeline's
+  ## What a new contract bundle does
+
+  The contract refresher's `:on_change` is wired, after any `:on_change`
+  the caller supplied, to every component that takes its configuration
+  from the bundle:
+
+    * `Telemetry.Pipeline.apply_contract/2` — stream schemas;
+    * `Shadow.Sync.apply_contract/2`, `Commands.Dispatcher.apply_contract/2`
+      and `Actions.apply_contract/2` — topics, formats, QoS; each
+      unsubscribes from what is gone and subscribes to what is new;
+    * `MQTT.Client.refresh/1` — the bundle may name the broker.
+
+  Those calls are asynchronous. Each component also reads the bundle
+  cached in storage when it starts, so the order in which they come up
+  does not matter. Enrollment's `:on_enrolled` is wired the same way
+  (`MQTT.Client.refresh/1` and each MQTT component's `refresh/1`): the
+  topics need the identity enrollment produces. In the other direction the pipeline's
   `:on_contract_refresh` defaults to forcing a refresh.
 
   ## Options
@@ -29,23 +43,27 @@ defmodule SootDeviceProtocol.Supervisor do
                             `SootDeviceProtocol.MQTT.Client.start_link/1`.
                             `:storage` is added to its `:transport_opts`
                             so the emqtt transport connects with the
-                            enrolled identity.
+                            enrolled identity, to the broker the bundle
+                            names.
     * `:contract_refresh` — keyword passed to
                             `SootDeviceProtocol.Contract.Refresh.start_link/1`.
     * `:shadow`           — keyword passed to
                             `SootDeviceProtocol.Shadow.Sync.start_link/1`.
     * `:commands`         — keyword passed to
                             `SootDeviceProtocol.Commands.Dispatcher.start_link/1`.
+    * `:actions`          — keyword passed to
+                            `SootDeviceProtocol.Actions.start_link/1`.
     * `:telemetry`        — keyword passed to
                             `SootDeviceProtocol.Telemetry.Pipeline.start_link/1`.
 
   Every component except enrollment is left out when its option is
-  absent, `nil` or `:disabled`.
+  absent, `nil` or `:disabled`. Shadow, commands and actions need
+  `:mqtt`; their `:mqtt_client` defaults to the MQTT client's name.
   """
 
   use Supervisor
 
-  alias SootDeviceProtocol.{Commands, Contract, Enrollment, MQTT, Shadow, Telemetry}
+  alias SootDeviceProtocol.{Actions, Commands, Contract, Enrollment, MQTT, Shadow, Telemetry}
 
   @spec start_link(keyword()) :: Supervisor.on_start()
   def start_link(opts) do
@@ -66,23 +84,51 @@ defmodule SootDeviceProtocol.Supervisor do
   @spec children(keyword()) :: [{module(), keyword()}]
   def children(opts) do
     storage = Keyword.fetch!(opts, :storage)
-    {contract, telemetry} = wire(enabled(opts, :contract_refresh), enabled(opts, :telemetry))
+    mqtt = enabled(opts, :mqtt)
+    mqtt_name = if mqtt, do: Keyword.get(mqtt, :name, MQTT.Client)
+
+    components =
+      [
+        {Shadow.Sync, enabled(opts, :shadow)},
+        {Commands.Dispatcher, enabled(opts, :commands)},
+        {Actions, enabled(opts, :actions)}
+      ]
+      |> Enum.reject(fn {_mod, child_opts} -> is_nil(child_opts) end)
+      |> Enum.map(fn {mod, child_opts} ->
+        {mod, child_opts |> Keyword.put_new(:storage, storage) |> put_client(mqtt_name)}
+      end)
+
+    telemetry = enabled(opts, :telemetry)
+    telemetry = telemetry && Keyword.put_new(telemetry, :storage, storage)
+
+    {contract, telemetry} =
+      wire(enabled(opts, :contract_refresh), telemetry, components, mqtt_name)
 
     [
-      {Enrollment, Keyword.get(opts, :enrollment, [])},
-      {MQTT.Client, enabled(opts, :mqtt)},
-      {Contract.Refresh, contract},
-      {Shadow.Sync, enabled(opts, :shadow)},
-      {Commands.Dispatcher, enabled(opts, :commands)},
-      {Telemetry.Pipeline, telemetry}
+      {Enrollment, enrollment(opts, storage, components, mqtt_name)},
+      {MQTT.Client, mqtt && with_transport_storage(mqtt, storage)},
+      {Contract.Refresh, contract && Keyword.put_new(contract, :storage, storage)}
     ]
-    |> Enum.reject(fn {_mod, child_opts} -> is_nil(child_opts) end)
-    |> Enum.map(fn
-      {MQTT.Client, child_opts} -> {MQTT.Client, with_transport_storage(child_opts, storage)}
-      {Commands.Dispatcher, child_opts} -> {Commands.Dispatcher, child_opts}
-      {mod, child_opts} -> {mod, Keyword.put_new(child_opts, :storage, storage)}
+    |> Kernel.++(components)
+    |> Kernel.++([{Telemetry.Pipeline, telemetry}])
+    |> Enum.reject(fn {_mod, child_opts} -> is_nil(child_opts) or child_opts == false end)
+  end
+
+  # Once enrolled there is an identity to connect and fill topics with.
+  defp enrollment(opts, storage, components, mqtt_name) do
+    enrollment = opts |> Keyword.get(:enrollment, []) |> Keyword.put_new(:storage, storage)
+    on_enrolled = Keyword.get(enrollment, :on_enrolled)
+    names = for {mod, child_opts} <- components, do: {mod, Keyword.get(child_opts, :name, mod)}
+
+    Keyword.put(enrollment, :on_enrolled, fn ->
+      if on_enrolled, do: on_enrolled.()
+      if mqtt_name, do: MQTT.Client.refresh(mqtt_name)
+      Enum.each(names, fn {mod, name} -> mod.refresh(name) end)
     end)
   end
+
+  defp put_client(child_opts, nil), do: child_opts
+  defp put_client(child_opts, mqtt_name), do: Keyword.put_new(child_opts, :mqtt_client, mqtt_name)
 
   # The emqtt transport reads the enrolled identity from storage.
   defp with_transport_storage(child_opts, storage) do
@@ -101,24 +147,33 @@ defmodule SootDeviceProtocol.Supervisor do
     end
   end
 
-  defp wire(contract, telemetry) when is_list(contract) and is_list(telemetry) do
+  defp wire(nil, telemetry, _components, _mqtt_name), do: {nil, telemetry}
+
+  defp wire(contract, telemetry, components, mqtt_name) do
     refresher = Keyword.get(contract, :name, Contract.Refresh)
-    pipeline = Keyword.get(telemetry, :name, Telemetry.Pipeline)
     on_change = Keyword.get(contract, :on_change)
+
+    appliers =
+      for {mod, child_opts} <-
+            components ++ if(telemetry, do: [{Telemetry.Pipeline, telemetry}], else: []) do
+        {mod, Keyword.get(child_opts, :name, mod)}
+      end
 
     contract =
       Keyword.put(contract, :on_change, fn bundle ->
         if on_change, do: on_change.(bundle)
-        Telemetry.Pipeline.apply_contract(pipeline, bundle)
+        # The bundle may name the broker; connect before the topics are
+        # applied.
+        if mqtt_name, do: MQTT.Client.refresh(mqtt_name)
+        Enum.each(appliers, fn {mod, name} -> mod.apply_contract(name, bundle) end)
       end)
 
     telemetry =
-      Keyword.put_new(telemetry, :on_contract_refresh, fn ->
-        Contract.Refresh.force_refresh(refresher)
-      end)
+      telemetry &&
+        Keyword.put_new(telemetry, :on_contract_refresh, fn ->
+          Contract.Refresh.force_refresh(refresher)
+        end)
 
     {contract, telemetry}
   end
-
-  defp wire(contract, telemetry), do: {contract, telemetry}
 end

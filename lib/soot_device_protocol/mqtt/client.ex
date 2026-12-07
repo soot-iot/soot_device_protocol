@@ -28,7 +28,16 @@ defmodule SootDeviceProtocol.MQTT.Client do
   (`c:SootDeviceProtocol.MQTT.Transport.stale?/1`; the emqtt transport
   does when the enrolled certificate in storage has been replaced). The
   client checks every `:stale_check_ms` and reconnects, which is how a
-  renewed certificate is picked up. `reconnect/1` forces the same.
+  renewed certificate is picked up. `reconnect/1` forces the same, and
+  `refresh/1` makes the check (or, while disconnected, a connect
+  attempt) happen now; `SootDeviceProtocol.Supervisor` calls it when a
+  new contract bundle has arrived, since the bundle may name the
+  broker.
+
+  A subscription the broker refuses (its ACL denies the filter) is
+  reported by `subscribe/4` as `{:error, {:subscribe_refused, code}}`
+  and not recorded. One that is refused while subscriptions are being
+  restored after a reconnect is logged and stays recorded.
 
   Handlers are arity-1 functions of a `SootDeviceProtocol.MQTT.Message`
   and run in the client's process, so anything that may block belongs in
@@ -97,6 +106,14 @@ defmodule SootDeviceProtocol.MQTT.Client do
   """
   @spec reconnect(t()) :: :ok | {:error, term()}
   def reconnect(server \\ __MODULE__), do: GenServer.call(server, :reconnect, 60_000)
+
+  @doc """
+  Look at the connection now instead of at the next retry or stale
+  check: connect if there is none, reconnect if the transport says the
+  current one is stale. Asynchronous.
+  """
+  @spec refresh(t()) :: :ok
+  def refresh(server \\ __MODULE__), do: GenServer.cast(server, :refresh)
 
   @doc """
   Have `pid` sent `{:soot_mqtt, client_pid, :connected}` and
@@ -214,6 +231,12 @@ defmodule SootDeviceProtocol.MQTT.Client do
   end
 
   @impl true
+  def handle_cast(:refresh, %State{transport: nil} = state),
+    do: {:noreply, state |> cancel_retry() |> connect()}
+
+  def handle_cast(:refresh, state), do: {:noreply, replace_if_stale(state)}
+
+  @impl true
   def handle_info({:soot_mqtt_msg, %Message{} = msg}, state) do
     Events.emit(
       [:soot_device, :mqtt, :inbound],
@@ -244,18 +267,8 @@ defmodule SootDeviceProtocol.MQTT.Client do
 
   def handle_info(:connect, state), do: {:noreply, %{state | retry_timer: nil}}
 
-  def handle_info(:stale_check, state) do
-    state =
-      if state.transport && function_exported?(state.transport_mod, :stale?, 1) &&
-           state.transport_mod.stale?(state.transport) do
-        Logger.info("soot_device_protocol mqtt: identity changed, reconnecting")
-        state |> drop_connection(:stale) |> cancel_retry() |> connect()
-      else
-        state
-      end
-
-    {:noreply, schedule_stale_check(state)}
-  end
+  def handle_info(:stale_check, state),
+    do: {:noreply, state |> replace_if_stale() |> schedule_stale_check()}
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state),
     do: {:noreply, %{state | watchers: Map.delete(state.watchers, ref)}}
@@ -288,10 +301,28 @@ defmodule SootDeviceProtocol.MQTT.Client do
         end
 
       {:error, reason} ->
-        Logger.warning("soot_device_protocol mqtt connect failed: #{inspect(reason)}")
+        log_connect_failure(reason)
         schedule_retry(state)
     end
   end
+
+  defp replace_if_stale(state) do
+    if state.transport && function_exported?(state.transport_mod, :stale?, 1) &&
+         state.transport_mod.stale?(state.transport) do
+      Logger.info("soot_device_protocol mqtt: identity or broker changed, reconnecting")
+      state |> drop_connection(:stale) |> cancel_retry() |> connect()
+    else
+      state
+    end
+  end
+
+  # Not failures: the device is waiting for enrollment, or for a
+  # contract bundle that names the broker.
+  defp log_connect_failure(reason) when reason in [:not_enrolled, :no_broker],
+    do: Logger.debug("soot_device_protocol mqtt not connecting yet: #{reason}")
+
+  defp log_connect_failure(reason),
+    do: Logger.warning("soot_device_protocol mqtt connect failed: #{inspect(reason)}")
 
   defp safe_connect(state) do
     state.transport_mod.connect(state.transport_opts, self())
@@ -304,8 +335,19 @@ defmodule SootDeviceProtocol.MQTT.Client do
     |> Enum.reverse()
     |> Enum.reduce_while(:ok, fn {filter, qos, _handler}, :ok ->
       case state.transport_mod.subscribe(state.transport, filter, qos) do
-        :ok -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
+        :ok ->
+          {:cont, :ok}
+
+        {:error, {:subscribe_refused, code}} ->
+          Logger.error(
+            "soot_device_protocol mqtt: the broker refused the subscription to " <>
+              "#{filter} (reason code #{code})"
+          )
+
+          {:cont, :ok}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
       end
     end)
   end
