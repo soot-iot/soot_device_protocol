@@ -5,7 +5,9 @@ defmodule SootDeviceProtocol.Contract.RefreshJitterTest do
   alias SootDeviceProtocol.Storage.Memory
   alias SootDeviceProtocol.Test.{FakeHTTP, PKI}
 
-  @url "https://example.test/.well-known/soot/contract"
+  # Unique to this module: telemetry handlers are global, and other
+  # async tests refresh contracts too.
+  @url "https://jitter.example.test/.well-known/soot/contract"
 
   setup do
     {:ok, http} = FakeHTTP.start_link()
@@ -61,7 +63,8 @@ defmodule SootDeviceProtocol.Contract.RefreshJitterTest do
 
     assert_receive {:event, [:soot_device, :contract, :refresh, :start], _, %{url: @url}}
 
-    assert_receive {:event, [:soot_device, :contract, :refresh, :stop], stop_meas, stop_meta}
+    assert_receive {:event, [:soot_device, :contract, :refresh, :stop], stop_meas,
+                    %{url: @url} = stop_meta}
 
     assert is_integer(stop_meas.duration_ms)
     # span passes through whatever the inner closure returned. attempt_refresh
