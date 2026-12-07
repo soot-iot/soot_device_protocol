@@ -13,12 +13,18 @@ defmodule Mix.Tasks.SootDeviceProtocol.Install.Docs do
     """
     #{short_doc()}
 
-    Wires the imperative device runtime (`SootDeviceProtocol.Supervisor`)
-    into a project's supervision tree, generates a small
-    `<App>.SootDeviceConfig` helper that builds the supervisor's option
-    keyword list from `Application` env, and seeds `config/config.exs`
-    with placeholder keys for the URLs, serial, bootstrap cert paths,
-    operational storage strategy, and persistence directory.
+    Wires the imperative device runtime into a project's supervision
+    tree: Mobius (the telemetry store) and `SootDeviceProtocol.Supervisor`.
+    Generates a small `<App>.SootDeviceConfig` helper that builds both
+    children's options from `Application` env, and seeds
+    `config/config.exs` with placeholder keys for the URLs, serial,
+    bootstrap credentials, trust chain, MQTT broker, operational storage
+    strategy, and persistence directory.
+
+    Enrollment and contract refresh run as generated. MQTT starts once
+    `:mqtt_host` is set; shadow and commands are added to
+    `protocol_opts/1` next to it. Telemetry starts once the
+    `:telemetry_streams` config key lists streams.
 
     The result is a project that boots a Soot device runtime as soon as
     `:#{:contract_url}` and friends are filled in (typically via
@@ -102,19 +108,94 @@ if Code.ensure_loaded?(Igniter) do
         \"\"\"
         @spec protocol_opts(keyword()) :: keyword()
         def protocol_opts(overrides \\\\ []) do
+          trust = trust_pems()
+
           [
             storage: storage_binding(),
             enrollment: [
               enroll_url: fetch!(:enroll_url),
+              enrollment_token: fetch!(:enrollment_token),
               bootstrap_cert: read_optional_file(fetch!(:bootstrap_cert_path)),
               bootstrap_key: read_optional_file(fetch!(:bootstrap_key_path)),
+              trust_pems: trust,
               subject: "/CN=" <> fetch!(:serial)
             ],
+            mqtt: mqtt_opts(trust),
             contract_refresh: [
-              url: fetch!(:contract_url)
-            ]
+              url: fetch!(:contract_url),
+              trust_pems: trust
+            ],
+            # With MQTT configured, add for example:
+            #   shadow: [
+            #     base_topic: "tenants/acme/devices/" <> fetch!(:serial) <> "/shadow",
+            #     mqtt_client: SootDeviceProtocol.MQTT.Client,
+            #     handlers: %{"led" => fn value, _meta -> MyApp.Led.set(value) end}
+            #   ],
+            #   commands: [mqtt_client: SootDeviceProtocol.MQTT.Client, commands: [...]],
+            telemetry: telemetry_opts(trust)
           ]
           |> Keyword.merge(overrides)
+        end
+
+        @doc \"\"\"
+        The telemetry streams, as
+        `SootDeviceProtocol.Telemetry.Pipeline` takes them, read from
+        the `:telemetry_streams` config key (or build the list here).
+        With none, the pipeline is not started. For example:
+
+            [
+              {"environment",
+               %{
+                 mode: :batch,
+                 metrics: [
+                   %{field: "temperature_c", metric: "sensor.temperature_c", type: :last_value}
+                 ]
+               }}
+            ]
+
+        fed by `:telemetry.execute([:sensor], %{temperature_c: 21.4})`.
+        \"\"\"
+        @spec streams() :: [{String.t(), map()}]
+        def streams, do: Application.get_env(@app, :telemetry_streams, [])
+
+        @doc \"\"\"
+        Options for the Mobius instance the telemetry pipeline reads:
+        the metrics the streams bind (and the report counters that tell
+        a fresh last value from a stale one). History is saved on clean
+        shutdown and every 15 minutes; a shorter `:autosave_interval`
+        loses less on a power cut and writes flash more often.
+        \"\"\"
+        @spec mobius_opts() :: keyword()
+        def mobius_opts do
+          [
+            metrics: SootDeviceProtocol.Telemetry.Pipeline.mobius_metrics(streams()),
+            persistence_dir: fetch!(:persistence_dir),
+            autosave_interval: 900
+          ]
+        end
+
+        defp mqtt_opts(trust) do
+          case fetch!(:mqtt_host) do
+            nil ->
+              nil
+
+            host ->
+              [transport_opts: [host: host, port: fetch!(:mqtt_port), trust_pems: trust]]
+          end
+        end
+
+        defp telemetry_opts(trust) do
+          case streams() do
+            [] -> nil
+            streams -> [base_url: fetch!(:ingest_url), trust_pems: trust, streams: streams]
+          end
+        end
+
+        defp trust_pems do
+          case read_optional_file(fetch!(:trust_pem_path)) do
+            nil -> []
+            pem -> [pem]
+          end
         end
 
         @doc "Fetches a single config key, raising if unset."
@@ -152,10 +233,25 @@ if Code.ensure_loaded?(Igniter) do
 
       igniter
       |> set_config(app_name, :contract_url, """
-      System.get_env("#{env_prefix}_CONTRACT_URL", "http://localhost:4000/.well-known/soot/contract")\
+      System.get_env("#{env_prefix}_CONTRACT_URL", "https://localhost:4000/.well-known/soot/contract")\
       """)
       |> set_config(app_name, :enroll_url, """
-      System.get_env("#{env_prefix}_ENROLL_URL", "http://localhost:4000/enroll")\
+      System.get_env("#{env_prefix}_ENROLL_URL", "https://localhost:4000/enroll")\
+      """)
+      |> set_config(app_name, :ingest_url, """
+      System.get_env("#{env_prefix}_INGEST_URL", "https://localhost:4000")\
+      """)
+      |> set_config(app_name, :enrollment_token, """
+      System.get_env("#{env_prefix}_ENROLLMENT_TOKEN")\
+      """)
+      |> set_config(app_name, :trust_pem_path, """
+      System.get_env("#{env_prefix}_TRUST_PEM", "priv/pki/trust_chain.pem")\
+      """)
+      |> set_config(app_name, :mqtt_host, """
+      System.get_env("#{env_prefix}_MQTT_HOST")\
+      """)
+      |> set_config(app_name, :mqtt_port, """
+      String.to_integer(System.get_env("#{env_prefix}_MQTT_PORT", "8883"))\
       """)
       |> set_config(app_name, :serial, """
       System.get_env("#{env_prefix}_SERIAL", "DEV-0000-000001")\
@@ -188,9 +284,17 @@ if Code.ensure_loaded?(Igniter) do
           unquote(config_module).protocol_opts()
         end
 
-      Igniter.Project.Application.add_new_child(
-        igniter,
-        {SootDeviceProtocol.Supervisor, {:code, child_opts_ast}}
+      mobius_opts_ast =
+        quote do
+          unquote(config_module).mobius_opts()
+        end
+
+      # Mobius first: the telemetry pipeline reads from it.
+      igniter
+      |> Igniter.Project.Application.add_new_child({Mobius, {:code, mobius_opts_ast}})
+      |> Igniter.Project.Application.add_new_child(
+        {SootDeviceProtocol.Supervisor, {:code, child_opts_ast}},
+        after: [Mobius]
       )
     end
 
@@ -202,28 +306,36 @@ if Code.ensure_loaded?(Igniter) do
 
       Generated:
         * `lib/#{app_name}/soot_device_config.ex` — builds the supervisor opts.
-        * `{SootDeviceProtocol.Supervisor, ...}` is now in your application
-          supervision tree.
+        * `{Mobius, ...}` and `{SootDeviceProtocol.Supervisor, ...}` are now
+          in your application supervision tree.
         * `config/config.exs` seeded with placeholder
           `:#{app_name}, :contract_url` etc., env-overridable via
           `#{env_prefix}_CONTRACT_URL`, `#{env_prefix}_ENROLL_URL`,
-          `#{env_prefix}_SERIAL`, `#{env_prefix}_BOOTSTRAP_CERT`,
-          `#{env_prefix}_BOOTSTRAP_KEY`, `#{env_prefix}_PERSISTENCE_DIR`.
+          `#{env_prefix}_INGEST_URL`, `#{env_prefix}_SERIAL`,
+          `#{env_prefix}_ENROLLMENT_TOKEN`, `#{env_prefix}_BOOTSTRAP_CERT`,
+          `#{env_prefix}_BOOTSTRAP_KEY`, `#{env_prefix}_TRUST_PEM`,
+          `#{env_prefix}_MQTT_HOST`, `#{env_prefix}_MQTT_PORT`,
+          `#{env_prefix}_PERSISTENCE_DIR`.
 
       Next steps:
 
-        1. Drop a bootstrap cert + key under `priv/pki/` (or point
-           `#{env_prefix}_BOOTSTRAP_CERT` / `_KEY` at the right paths
-           on your target). The backend operator hands these out as
-           part of pre-provisioning.
+        1. Put the bootstrap cert + key and the backend's trust chain
+           under `priv/pki/` (or point `#{env_prefix}_BOOTSTRAP_CERT`,
+           `_BOOTSTRAP_KEY` and `_TRUST_PEM` at them on your target),
+           and set `#{env_prefix}_ENROLLMENT_TOKEN`. The backend operator
+           hands these out when pre-provisioning the device. Servers
+           are verified against the trust chain and by host name;
+           nothing connects without it.
         2. Set `#{env_prefix}_CONTRACT_URL` and friends to the URLs
            your Soot backend is serving from.
-        3. Boot the app — the supervisor starts enrollment, contract
-           refresh and (if configured) MQTT.
-        4. For telemetry, start Mobius with your metrics before the
-           supervisor and add a `telemetry:` entry (see
-           `SootDeviceProtocol.Telemetry.Pipeline`) to
-           `protocol_opts/1`.
+        3. Boot the app: the supervisor enrolls and fetches the
+           contract.
+        4. MQTT: set `#{env_prefix}_MQTT_HOST`. The client connects with
+           the enrolled certificate. Add `shadow:` / `commands:` to
+           `protocol_opts/1` (there is a commented example).
+        5. Telemetry: set `config :#{app_name}, telemetry_streams: [...]`
+           (see `streams/0` in the helper). Mobius is started with the
+           metrics they bind.
 
       For the higher-level DSL with declarative `identity`, `shadow`,
       `commands`, and `telemetry` blocks, see `mix igniter.install soot_device`.
