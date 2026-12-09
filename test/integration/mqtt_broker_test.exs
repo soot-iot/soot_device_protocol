@@ -20,7 +20,7 @@ defmodule SootDeviceProtocol.Integration.MQTTBrokerTest do
   @moduletag :mqtt_broker
   @moduletag timeout: 120_000
 
-  @image System.get_env("MOSQUITTO_IMAGE", "eclipse-mosquitto:2.0")
+  @image System.get_env("MOSQUITTO_IMAGE", "eclipse-mosquitto:2.1.4-alpine")
   @tenant "0b1e7c5e-0000-4000-8000-00000000aaaa"
   @device "0b1e7c5e-0000-4000-8000-00000000dddd"
   @shadow "tenants/#{@tenant}/devices/#{@device}/shadow"

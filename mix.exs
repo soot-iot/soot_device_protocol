@@ -88,6 +88,8 @@ defmodule SootDeviceProtocol.MixProject do
       # Optional MQTT 5 client; the runtime only loads it via the
       # :emqtt transport, so a device that only uses the test transport
       # (or another implementation) need not pull it in.
+      # emqtt 1.16.2 (the latest) requires `quicer` 0.2.15 exactly, so
+      # quicer stays there although 0.4.x exists.
       {:emqtt, "~> 1.16", optional: true},
       # Optional codec for commands, actions and shadows the backend
       # declares with `payload_format: :cbor` (SootDeviceProtocol.Payload).
