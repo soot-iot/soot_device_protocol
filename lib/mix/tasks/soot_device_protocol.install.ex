@@ -21,9 +21,9 @@ defmodule Mix.Tasks.SootDeviceProtocol.Install.Docs do
     bootstrap credentials, trust chain, MQTT broker, operational storage
     strategy, and persistence directory.
 
-    Enrollment and contract refresh run as generated. MQTT starts once
-    `:mqtt` is true (or `:mqtt_host` is set) and connects, as the
-    enrolled device, to the broker the contract bundle names; shadow,
+    Enrollment, contract refresh and MQTT run as generated. The MQTT
+    client connects, as the enrolled device, to the broker the contract
+    bundle names (`:mqtt` set to false leaves it out); shadow,
     commands and actions are added to `protocol_opts/1` next to it and
     take their topics from the bundle. Telemetry starts once the
     `:telemetry_streams` config key lists streams.
@@ -261,7 +261,7 @@ if Code.ensure_loaded?(Igniter) do
       System.get_env("#{env_prefix}_TRUST_PEM", "priv/pki/trust_chain.pem")\
       """)
       |> set_config(app_name, :mqtt, """
-      System.get_env("#{env_prefix}_MQTT", "false") == "true"\
+      System.get_env("#{env_prefix}_MQTT", "true") == "true"\
       """)
       |> set_config(app_name, :mqtt_host, """
       System.get_env("#{env_prefix}_MQTT_HOST")\
@@ -343,11 +343,11 @@ if Code.ensure_loaded?(Igniter) do
            your Soot backend is serving from.
         3. Boot the app: the supervisor enrolls and fetches the
            contract.
-        4. MQTT: add `{:emqtt, "~> 1.16"}` to your deps and set
-           `#{env_prefix}_MQTT=true`. The client connects to the broker
-           the contract bundle names (`#{env_prefix}_MQTT_HOST` /
-           `_MQTT_PORT` override it) with the enrolled certificate, its
-           device id as client id and its tenant id as username. Add
+        4. MQTT: the client connects to the broker the contract bundle
+           names (`#{env_prefix}_MQTT_HOST` / `_MQTT_PORT` override it)
+           with the enrolled certificate, its device id as client id
+           and its tenant id as username. `#{env_prefix}_MQTT=false`
+           leaves MQTT out. Add
            `shadow:` / `commands:` / `actions:` to `protocol_opts/1`
            (there is a commented example); their topics come from the
            bundle.

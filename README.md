@@ -14,7 +14,7 @@ this layer and starts the same processes.
 | Identity: bootstrap cert + token → operational certificate, device id, tenant id | `SootDeviceProtocol.Enrollment`, `SootDeviceProtocol.Identity` |
 | Contract bundle fetch, signature check, change notification | `SootDeviceProtocol.Contract.Refresh`, `SootDeviceProtocol.Contract.Bundle` |
 | Trust anchors: the firmware's, plus those a verified bundle introduces | `SootDeviceProtocol.Trust` |
-| MQTT 5 client with reconnect (emqtt, optional dep, or the in-memory test transport) | `SootDeviceProtocol.MQTT.Client` |
+| MQTT 5 client with reconnect (emqtt, or the in-memory test transport) | `SootDeviceProtocol.MQTT.Client` |
 | TLS options: chain and host name verification, in-memory client identity | `SootDeviceProtocol.TLS` |
 | Shadow desired/delta/reported/get, on the bundle's topics | `SootDeviceProtocol.Shadow.Sync` |
 | Commands from the backend, answered on the MQTT 5 response topic | `SootDeviceProtocol.Commands.Dispatcher` |
@@ -36,10 +36,11 @@ It brings in [Mobius](https://github.com/mobius-home/mobius) and
 [arrow](https://github.com/lawik/arrow) (both pure Elixir, from GitHub).
 `cbor` is optional: add `{:cbor, "~> 1.0"}` when the backend declares a
 command, action or shadow with `payload_format: :cbor`.
-`emqtt` is optional and only needed for the real MQTT transport. Building it
-compiles the `quicer` NIF from source (needs `cmake` and a C toolchain); with
-emqtt 1.16 / quicer 0.2.15 that works with GCC 13 and fails with GCC 15,
-which is why CI runs on `ubuntu-24.04`.
+`emqtt`, the MQTT client, comes with it. It is built without its QUIC
+transport (`BUILD_WITHOUT_QUIC`, set in this library's `mix.exs`), so nothing
+is compiled from C and it cross-compiles for every Nerves target; MQTT runs
+over TLS on TCP. Mix still fetches `quicer`, the QUIC NIF emqtt's package
+lists, but does not compile it and it is not part of a release.
 
 ## Usage
 

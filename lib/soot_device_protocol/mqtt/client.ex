@@ -302,6 +302,7 @@ defmodule SootDeviceProtocol.MQTT.Client do
 
         case resubscribe(state) do
           :ok ->
+            Logger.info("soot_device_protocol mqtt: connected#{describe(transport)}")
             notify(state, :connected)
             state
 
@@ -313,6 +314,10 @@ defmodule SootDeviceProtocol.MQTT.Client do
         state |> log_connect_failure(reason) |> schedule_retry()
     end
   end
+
+  # " to host:port" for a transport that knows where it connected.
+  defp describe(%{endpoint: %{host: host, port: port}}), do: " to #{host}:#{port}"
+  defp describe(_transport), do: ""
 
   defp replace_if_stale(state) do
     if state.transport && function_exported?(state.transport_mod, :stale?, 1) &&

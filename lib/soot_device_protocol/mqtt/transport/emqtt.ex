@@ -3,9 +3,15 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
   Production MQTT 5 transport over the `:emqtt` Erlang client, connecting
   over TLS as the enrolled device.
 
-  `:emqtt` is an optional dependency: add `{:emqtt, "~> 1.16"}` to the
-  application's deps. Without it `connect/2` returns
-  `{:error, :emqtt_not_available}`.
+  `:emqtt` is a dependency of this library, built without its QUIC
+  transport and so without a NIF (see `mix.exs`); MQTT runs over TLS on
+  TCP.
+
+  `:emqtt` logs every packet it sends and receives at `:debug`, which on
+  a device fills the log buffer within minutes. Its log level is
+  therefore raised to `:info` before the first connect. To see the
+  packets, set `config :soot_device_protocol, emqtt_log_level: :debug`
+  (any `:logger` level, or `false` to leave `:emqtt`'s level alone).
 
   ## Who the device connects as
 
@@ -89,10 +95,6 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
 
   @behaviour SootDeviceProtocol.MQTT.Transport
 
-  # :emqtt is optional; without it this module still compiles (and
-  # `connect/2` returns `{:error, :emqtt_not_available}`).
-  @compile {:no_warn_undefined, :emqtt}
-
   alias SootDeviceProtocol.Contract.Bundle
   alias SootDeviceProtocol.{Enrollment, Identity, Storage, TLS, Trust}
   alias SootDeviceProtocol.MQTT.Message
@@ -109,12 +111,24 @@ defmodule SootDeviceProtocol.MQTT.Transport.EMQTT do
 
   @impl true
   def connect(opts, owner) when is_pid(owner) do
-    if Code.ensure_loaded?(:emqtt) do
-      with {:ok, emqtt_opts, identity} <- emqtt_options(opts) do
-        do_connect(emqtt_opts, owner, opts, identity)
-      end
-    else
-      {:error, :emqtt_not_available}
+    with {:ok, emqtt_opts, identity} <- emqtt_options(opts) do
+      quiet_emqtt()
+      do_connect(emqtt_opts, owner, opts, identity)
+    end
+  end
+
+  # See the moduledoc. Setting the level again is cheap, and doing it on
+  # every connect means a level changed in the application environment
+  # at runtime applies from the next reconnect.
+  defp quiet_emqtt do
+    case Application.get_env(:soot_device_protocol, :emqtt_log_level, :info) do
+      false ->
+        :ok
+
+      level ->
+        _ = Application.load(:emqtt)
+        _ = :logger.set_application_level(:emqtt, level)
+        :ok
     end
   end
 

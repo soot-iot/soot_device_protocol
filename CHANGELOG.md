@@ -5,6 +5,21 @@
 Initial public release. Imperative device-side runtime for the Soot
 framework.
 
+### MQTT is part of the library
+
+* `emqtt` is a dependency, no longer an optional one a device project
+  had to add. It is built without its QUIC transport
+  (`BUILD_WITHOUT_QUIC`), and `quicer`, the NIF behind that transport,
+  is fetched but neither compiled nor shipped, so firmware for any
+  Nerves target builds without `cmake`. `MQTT.Transport.EMQTT.connect/2`
+  no longer returns `{:error, :emqtt_not_available}`.
+* `mix soot_device_protocol.install`: `:mqtt` is on unless
+  `<APP>_MQTT=false`.
+* emqtt logs every packet at `:debug`; its log level is raised to
+  `:info` before the first connect (`config :soot_device_protocol,
+  emqtt_log_level: ...` changes that).
+* Enrollment and each MQTT connect are logged at `:info`.
+
 ### One TLS connection, one identity
 
 * `HTTPClient.HTTPC` no longer reuses a kept-alive connection across a

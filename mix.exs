@@ -1,3 +1,11 @@
+# emqtt is built without its QUIC transport, which nothing here uses:
+# QUIC is the `quicer` NIF (msquic and an OpenSSL of its own, built with
+# cmake), which does not cross-compile for Nerves targets. emqtt's
+# build reads this variable; setting it here covers every project that
+# has this library among its dependencies, because Mix loads this file
+# before it compiles any of them. See the `:quicer` entry in deps/0.
+System.put_env("BUILD_WITHOUT_QUIC", "1")
+
 defmodule SootDeviceProtocol.MixProject do
   use Mix.Project
 
@@ -85,12 +93,14 @@ defmodule SootDeviceProtocol.MixProject do
       # Pure-Elixir Arrow IPC for the ingest wire format. 0.2.0 is not
       # on Hex yet.
       {:arrow, github: "lawik/arrow", branch: "main"},
-      # Optional MQTT 5 client; the runtime only loads it via the
-      # :emqtt transport, so a device that only uses the test transport
-      # (or another implementation) need not pull it in.
-      # emqtt 1.16.2 (the latest) requires `quicer` 0.2.15 exactly, so
-      # quicer stays there although 0.4.x exists.
-      {:emqtt, "~> 1.16", optional: true},
+      # The MQTT 5 client behind SootDeviceProtocol.MQTT.Transport.EMQTT.
+      # Pure Erlang as built here (see the top of this file).
+      {:emqtt, "~> 1.16"},
+      # emqtt's Hex package always lists quicer, the NIF of its QUIC
+      # transport (1.16.2 wants 0.2.15 exactly). Mix therefore fetches
+      # it, but it is neither compiled nor shipped: emqtt built with
+      # BUILD_WITHOUT_QUIC does not refer to it.
+      {:quicer, "0.2.15", override: true, compile: false, app: false, runtime: false},
       # Optional codec for commands, actions and shadows the backend
       # declares with `payload_format: :cbor` (SootDeviceProtocol.Payload).
       {:cbor, "~> 1.0", optional: true},

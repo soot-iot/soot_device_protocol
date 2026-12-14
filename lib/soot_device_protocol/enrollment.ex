@@ -257,6 +257,10 @@ defmodule SootDeviceProtocol.Enrollment do
          {:ok, response} <- post_enroll(state, csr_pem),
          {:ok, decoded} <- decode_response(response),
          :ok <- persist_identity(state.storage, private, decoded) do
+      Logger.info(
+        "soot_device_protocol enrolled: device #{decoded.device_id}, tenant #{decoded.tenant_id}"
+      )
+
       notify_enrolled(state.on_enrolled)
 
       {:ok,
