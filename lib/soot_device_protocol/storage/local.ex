@@ -10,7 +10,9 @@ defmodule SootDeviceProtocol.Storage.Local do
   avoid filename collisions.
 
   Atomic writes go through a sibling `*.tmp` file followed by a rename,
-  so a crash mid-write never leaves a half-written value.
+  so a crash mid-write never leaves a half-written value, and the file
+  is synced to the disk before `put/3` returns, so a value survives a
+  power cut right after it was stored.
 
   Values are read back with `:erlang.binary_to_term(bin, [:safe])`: a
   value may hold the atoms of this library's modules and structs (they
@@ -87,11 +89,41 @@ defmodule SootDeviceProtocol.Storage.Local do
     bin = :erlang.term_to_binary(value)
 
     with :ok <- File.mkdir_p(Path.dirname(path)),
-         :ok <- File.write(tmp, bin),
+         :ok <- write_synced(tmp, bin),
          :ok <- File.rename(tmp, path) do
-      :ok
+      sync(path)
     else
       {:error, _} = err -> err
+    end
+  end
+
+  # The value is on the disk when `put/3` returns, not in the page
+  # cache: a device that loses power a few seconds after it enrolled
+  # must find its identity when it comes back, because its enrollment
+  # token is used up. The file is synced before the rename (so the name
+  # never points at a half-written value) and again after it, which
+  # makes ext4 and f2fs commit the rename as well.
+  defp write_synced(path, bin) do
+    with {:ok, fd} <- :file.open(path, [:write, :raw, :binary]) do
+      result =
+        with :ok <- :file.write(fd, bin) do
+          :file.sync(fd)
+        end
+
+      _ = :file.close(fd)
+      result
+    end
+  end
+
+  defp sync(path) do
+    case :file.open(path, [:read, :raw]) do
+      {:ok, fd} ->
+        _ = :file.sync(fd)
+        _ = :file.close(fd)
+        :ok
+
+      {:error, _} = err ->
+        err
     end
   end
 

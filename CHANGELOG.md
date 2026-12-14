@@ -15,6 +15,11 @@ framework.
   no telemetry upload after a reboot. Found on `qemu_aarch64` firmware.
   A value that does not decode is now tried again with this library's
   modules loaded.
+* `Storage.Local.put/3` syncs the file to the disk. A device powered
+  off within seconds of enrolling used to come back without its
+  identity, and with its enrollment token used up it could not enroll
+  again. Found by restarting the `qemu_aarch64` VM right after
+  enrollment.
 * `Contract.Refresh` no longer reports `:unchanged` when it holds only
   the fingerprint of the current bundle and not the bundle; it fetches
   and applies it.
