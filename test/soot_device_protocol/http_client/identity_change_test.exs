@@ -221,6 +221,11 @@ defmodule SootDeviceProtocol.HTTPClient.IdentityChangeTest do
         url: url <> "/.well-known/soot/contract",
         trust_pems: [ctx.ca.cert_pem],
         auto_refresh: false,
+        # A failed refresh is retried after a jittered backoff, which
+        # can be a few milliseconds: keep that retry out of the test,
+        # which counts the requests it makes itself.
+        initial_backoff_ms: :timer.hours(1),
+        max_backoff_ms: :timer.hours(1),
         http_opts: [profile: profile]
       ]
 
