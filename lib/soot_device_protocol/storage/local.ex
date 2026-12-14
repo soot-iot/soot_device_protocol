@@ -110,13 +110,15 @@ defmodule SootDeviceProtocol.Storage.Local do
   # directory hundreds of times; a device keeps the default.
   defp write_synced(path, bin) do
     with {:ok, fd} <- :file.open(path, [:write, :raw, :binary]) do
-      result =
-        with :ok <- :file.write(fd, bin) do
-          if sync?(), do: :file.sync(fd), else: :ok
-        end
-
+      result = write_and_sync(fd, bin)
       _ = :file.close(fd)
       result
+    end
+  end
+
+  defp write_and_sync(fd, bin) do
+    with :ok <- :file.write(fd, bin) do
+      if sync?(), do: :file.sync(fd), else: :ok
     end
   end
 
