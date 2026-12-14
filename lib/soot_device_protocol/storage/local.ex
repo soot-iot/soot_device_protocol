@@ -11,6 +11,11 @@ defmodule SootDeviceProtocol.Storage.Local do
 
   Atomic writes go through a sibling `*.tmp` file followed by a rename,
   so a crash mid-write never leaves a half-written value.
+
+  Values are read back with `:erlang.binary_to_term(bin, [:safe])`: a
+  value may hold the atoms of this library's modules and structs (they
+  are loaded if need be) and otherwise only atoms the reading code
+  itself names.
   """
 
   @behaviour SootDeviceProtocol.Storage
@@ -37,11 +42,7 @@ defmodule SootDeviceProtocol.Storage.Local do
 
     case File.read(path) do
       {:ok, bin} ->
-        try do
-          {:ok, :erlang.binary_to_term(bin, [:safe])}
-        rescue
-          ArgumentError -> :error
-        end
+        decode(bin)
 
       {:error, :enoent} ->
         :error
@@ -49,6 +50,34 @@ defmodule SootDeviceProtocol.Storage.Local do
       {:error, _} ->
         :error
     end
+  end
+
+  # Values are decoded with `:safe`, which refuses atoms the VM does not
+  # know yet. Firmware runs in interactive mode, where a module (and the
+  # atoms of its structs) is only loaded on first use: right after boot
+  # a value stored before the restart, the contract bundle for one, can
+  # name atoms nothing has loaded yet. So a value that does not decode
+  # is tried once more with every module of this library loaded.
+  defp decode(bin) do
+    {:ok, :erlang.binary_to_term(bin, [:safe])}
+  rescue
+    ArgumentError ->
+      load_library()
+
+      try do
+        {:ok, :erlang.binary_to_term(bin, [:safe])}
+      rescue
+        ArgumentError -> :error
+      end
+  end
+
+  defp load_library do
+    case :application.get_key(:soot_device_protocol, :modules) do
+      {:ok, modules} -> _ = :code.ensure_modules_loaded(modules)
+      :undefined -> _ = Code.ensure_loaded(SootDeviceProtocol.Contract.Bundle)
+    end
+
+    :ok
   end
 
   @impl true

@@ -224,7 +224,9 @@ defmodule SootDeviceProtocol.Contract.Refresh do
   defp attempt_refresh(%State{} = state) do
     with {:ok, manifest_json} <- fetch_manifest(state),
          {:ok, %Bundle{} = bundle} <- Bundle.parse_manifest(manifest_json) do
-      if bundle.fingerprint == state.current_fingerprint do
+      # Unchanged only if the bundle itself is at hand: with just its
+      # fingerprint left in storage it is fetched and applied again.
+      if bundle.fingerprint == state.current_fingerprint and state.current_bundle != nil do
         {:ok, :unchanged}
       else
         attempt_apply_bundle(state, bundle)

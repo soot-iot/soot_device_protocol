@@ -5,6 +5,20 @@
 Initial public release. Imperative device-side runtime for the Soot
 framework.
 
+### A restarted device keeps its contract
+
+* `Storage.Local.get/2` could not read a stored contract bundle right
+  after boot: values are decoded with `:safe`, firmware runs in
+  interactive mode, and nothing had loaded the `Contract.Bundle` struct
+  yet. A restarted device therefore came up without its contract and,
+  as long as the backend served the same bundle, never applied one:
+  no telemetry upload after a reboot. Found on `qemu_aarch64` firmware.
+  A value that does not decode is now tried again with this library's
+  modules loaded.
+* `Contract.Refresh` no longer reports `:unchanged` when it holds only
+  the fingerprint of the current bundle and not the bundle; it fetches
+  and applies it.
+
 ### MQTT is part of the library
 
 * `emqtt` is a dependency, no longer an optional one a device project

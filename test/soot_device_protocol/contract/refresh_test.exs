@@ -67,6 +67,44 @@ defmodule SootDeviceProtocol.Contract.RefreshTest do
     assert {:ok, :unchanged} = Refresh.refresh(pid)
   end
 
+  test "a stored fingerprint without its bundle is fetched and applied again", ctx do
+    test = self()
+
+    start = fn ->
+      Refresh.start_link(
+        url: @url,
+        storage: ctx.storage,
+        trust_pems: ctx.trust_pems,
+        interval_ms: 60_000,
+        on_change: fn bundle -> send(test, {:change, bundle}) end,
+        http_client: FakeHTTP,
+        http_opts: [agent: ctx.http],
+        auto_refresh: false,
+        name: nil
+      )
+    end
+
+    {:ok, pid} = start.()
+    assert {:ok, :updated} = Refresh.refresh(pid)
+    assert_receive {:change, %Bundle{}}
+    GenServer.stop(pid)
+
+    # a restart that finds the fingerprint but not the bundle
+    :ok = Storage.put(ctx.storage, :contract_bundle, :unreadable)
+
+    {:ok, pid} = start.()
+    assert {:ok, :updated} = Refresh.refresh(pid)
+    assert_receive {:change, %Bundle{} = bundle}
+    assert bundle.fingerprint == ctx.fixture.fingerprint
+    assert {:ok, %Bundle{}} = Storage.get(ctx.storage, :contract_bundle)
+
+    # and with the bundle at hand a restart changes nothing
+    GenServer.stop(pid)
+    {:ok, pid} = start.()
+    assert {:ok, :unchanged} = Refresh.refresh(pid)
+    refute_receive {:change, _}
+  end
+
   test "verification failure leaves the cached bundle in place", ctx do
     other = PKI.build_ca("/CN=Wrong CA")
 
