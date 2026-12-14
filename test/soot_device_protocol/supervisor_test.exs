@@ -350,6 +350,11 @@ defmodule SootDeviceProtocol.SupervisorTest do
     subscriptions = fn -> TestTransport.subscriptions(:sys.get_state(names.mqtt).transport) end
 
     settle = fn ->
+      # Enrollment asks the refresher for the contract with a cast; let
+      # that run before the test serves another bundle, or it is this
+      # refresh that picks the new one up and the test's own finds
+      # nothing changed.
+      _ = Contract.Refresh.current(names.refresh)
       Commands.Dispatcher.list(names.commands)
       Shadow.Sync.current(names.shadow)
       Actions.list(names.actions)

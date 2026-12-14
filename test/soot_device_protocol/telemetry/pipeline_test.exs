@@ -118,7 +118,15 @@ defmodule SootDeviceProtocol.Telemetry.PipelineTest do
       ]
     ]
 
-    start_supervised!({Pipeline, Keyword.merge(defaults, opts)}, id: make_ref())
+    # :temporary: a test that stops its pipeline to start the "next
+    # boot" must not have the supervisor start the old one again next
+    # to it, on the same storage.
+    start_supervised!(
+      Supervisor.child_spec({Pipeline, Keyword.merge(defaults, opts)},
+        id: make_ref(),
+        restart: :temporary
+      )
+    )
   end
 
   # Record a Mobius-style snapshot of the environment metrics at `ts`.
