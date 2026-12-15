@@ -162,6 +162,9 @@ defmodule SootDeviceProtocol.MQTT.ClientTest do
       :ok = Client.refresh(client)
       assert_receive {:test_transport_connected, second}
       assert second.agent != first.agent
+      # The transport reports the connection before the client has
+      # subscribed again; a call to the client returns after that.
+      assert Client.connected?(client)
       assert TestTransport.subscriptions(second) == MapSet.new(["kept"])
     end
   end
